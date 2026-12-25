@@ -1,0 +1,44 @@
+**ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz**************************
+**PARASOLID !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~0123456789**************************
+**PART1;
+MC=unknown;
+MC_MODEL=unknown;
+MC_ID=unknown;
+OS=unknown;
+OS_RELEASE=unknown;
+FRU=Parasolid 32.0.170;
+APPL=Onshape;
+SITE=unknown;
+USER=unknown;
+FORMAT=text;
+GUISE=transmit;
+KEY=BTGapi::writeModels_.xmt;
+FILE=BTGapi::writeModels_.xmt;
+DATE=2019-10-26T02:09:49 (UTC);
+**PART2;
+SCH=SCH_3200170_32001;
+USFLD_SIZE=0;
+**PART3;
+**END_OF_HEADER*****************************************************************
+T51 : TRANSMIT FILE created by modeller version 320017023 SCH_3200170_32001_1300
+6227 0 12 34 CCCCCCI4 mesh1006 0 I8 polyline1008 0 CCCCCCCDI5 owner1040 0 CCCCCC
+I13 boundary_mesh1006 0 I17 boundary_polyline1008 0 CCCA16 index_map_offset0 0 1
+ dA9 index_map82 0 A17 node_id_index_map82 0 A20 schema_embedding_map82 0 A5 chi
+ld12 0 A14 lowest_node_id0 0 1 dA16 mesh_offset_data206 0 Z1 109 2 3 0 0 0 0 0 0
+ 1e3 1e-8 0 4 0 1 0 1 1 5 6 0 0 0 0 7 0 0 0 0 0 0 0 0 0 81 255 1 2 108 8 1 9 0 0
+ 10 11 70 11 CI9 list_type0 0 1 uI10 notransmit0 0 1 lCCCDCCDI12 finger_index0 0
+ 1 dI12 finger_block1012 0 CZ3 0 4 T1 0 0 6 20 1 12 12 13 255 5 57 0 1 0 13 0 0
+ 14 0 54 255 6 96 0 13 0 0 0 +0 -.002 0 0 1 0 .0144 .001 0 0 1 19 8 CCCCCCCA5 ow
+ner12 0 Z7 88 0 1 14 0 15 V0 19 14 56 0 1 0 7 5 S0 13 15 87 0 0 0 0 0 0 7 13 14
+ 255 13 86 10 ?0 0 0 5 6 +0 0 0 0 15 81 1 10 109 8 13 16 0 2 0 17 80 255 1 8 18
+ 19 9000 0 0 0 0 3 5 0 0 0 FFTFTFTTFFFFFF3 81 1 16 107 20 13 21 10 0 0 22 84 255
+ 3 17 JPC80 1 20 0 23 8001 0 0 0 0 3 5 0 0 0 FFFFTFTFFFFFFF2 81 1 21 102 18 13 0
+ 16 0 24 25 83 255 3 22 0 0 0 80 1 18 26 27 9000 0 0 0 0 3 6 0 0 0 FFTFTFTTFFFFF
+F1 81 1 24 103 18 1 0 28 21 0 29 82 255 3 25 14 0 2 81 1 28 104 30 1 24 31 0 0 3
+2 82 3 29 14 0 3 80 1 30 33 34 8038 0 0 0 0 0 0 0 0 0 TTTTTTTTTTTTTF10 81 1 31 1
+05 33 1 28 9 0 0 35 98 255 6 32 79 45 82 105 110 103 80 1 33 36 37 8017 0 0 0 0
+ 0 0 0 0 0 TTTTTTTTTTTTTF3 81 1 9 106 38 1 31 2 0 0 39 84 6 35 O-Ring80 1 38 20
+ 40 8040 0 0 0 0 3 5 0 0 0 TTTFFFFFFFFFFF2 83 3 39 0 0 0 79 255 17 40 SDL/TYSA_C
+OLOUR_279 13 37 SDL/TYSA_NAME79 14 34 SDL/TYSA_UNAME79 9 27 BTI/DetId79 15 23 SD
+L/TYSA_COLOUR79 12 19 BTI/ExportId74 4 CI16 index_map_offset0 0 1 dCCZ20 12 6 0
+ 0 24 28 31 9 16 10 0 0 0 0 0 0 0 0 0 0 0 0 0 0 84 3 11 JPD1 0 

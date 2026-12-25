@@ -12,6 +12,8 @@
 
 ## 交互式几何 Viewer
 
+运行 `python tools/automate/serve.py --open` 浏览 AutoMate 公开目录中的 451,967 个零件。Gensolid 直接从原始 `.x_t` 生成并缓存预览，无需 STEP。“原线框 441 件”收录了已能生成网格的回归样本。界面区分已校验体的细分结果和按 XT 面生成的显示网格。详见 [AutoMate 零件库](tools/automate/README.md)。
+
 运行 `python tools/viewer.py`，打开 `http://127.0.0.1:8765`。可旋转/缩放、修改参数、查看检查结果并导出 JSON。五个场景直接调用 Rust 内核，无需 npm 或外部服务。
 
 新增凸轮廓离轴旋转、多截面凸多边形实体放样、兼容有理曲线的光滑曲面放样，以及任意次数 NURBS 曲线—曲面的区间根认证。一般曲面—曲面求交提供数值交线和全局可能区域，**分支连接完整性尚未认证**。预览网格没有弦高保证。具体范围见 [新增实现与公开证据](docs/advanced-modeling.md)；`python tools/benchmark-advanced.py` 可复现新增用例。

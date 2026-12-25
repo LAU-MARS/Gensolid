@@ -1,4 +1,5 @@
 /target
+/.automate-cache/
 /baseline
 **/*.rs.bk
 Cargo.lock.orig

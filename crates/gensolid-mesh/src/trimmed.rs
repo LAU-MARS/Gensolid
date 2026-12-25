@@ -15,6 +15,9 @@ use gensolid_topo::{BodyId, BodyKind, EdgeId, FaceId, FinId, Model, Sense, Verte
 
 use crate::Tessellation;
 
+mod swept;
+mod torus;
+
 #[derive(Clone)]
 enum DiscretizedEdge {
     Bounded {
@@ -148,8 +151,16 @@ fn discretize_edge(
                 });
             }
 
+            let sweep_bound = swept::boundary_second_derivative(model, edge_id, curve)?;
             let mut n = if sv == ev { 6usize } else { 2usize };
             let seg_sagitta = |count: usize| -> Result<f64> {
+                if let Some(m) = sweep_bound {
+                    return Ok(taylor_patch_bound(
+                        [m, 0.0, 0.0],
+                        (span / count as f64).next_up(),
+                        0.0,
+                    ));
+                }
                 match curve {
                     Curve::Circle(c) => {
                         let h = (span / count as f64).next_up();
@@ -388,7 +399,7 @@ fn in_interior_cone_ccw(prev: Point2, here: Point2, next: Point2, target: Point2
     };
     match turn {
         Sign::Positive | Sign::Zero => s_prev == Sign::Positive && s_next == Sign::Positive,
-        Sign::Negative => !(s_prev == Sign::Negative && s_next == Sign::Negative),
+        Sign::Negative => s_prev == Sign::Positive || s_next == Sign::Positive,
     }
 }
 
@@ -406,7 +417,7 @@ fn triangulate_polygon_with_holes(
         max_b.total_cmp(&max_a)
     });
 
-    for hole in &holes {
+    for (hole_idx, hole) in holes.iter().enumerate() {
         if hole.len() < 3 {
             return Err(Error::degenerate("hole loop has fewer than 3 vertices"));
         }
@@ -459,11 +470,9 @@ fn triangulate_polygon_with_holes(
             let mut blocked = false;
             // Check against all outer edges not sharing `op`
             for k in 0..outer.len() {
-                let a = outer[k].0;
-                let b = outer[(k + 1) % outer.len()].0;
-                if (a.x - op.x).hypot(a.y - op.y) <= p.solver()
-                    || (b.x - op.x).hypot(b.y - op.y) <= p.solver()
-                {
+                let (a, a_id) = outer[k];
+                let (b, b_id) = outer[(k + 1) % outer.len()];
+                if a_id == outer[oi].1 || b_id == outer[oi].1 {
                     continue;
                 }
                 if segments_properly_intersect_or_touch(hp, op, a, b, p.solver()) {
@@ -474,14 +483,14 @@ fn triangulate_polygon_with_holes(
             if blocked {
                 continue;
             }
-            // Check against all edges of ALL holes (unless sharing `hp`)
-            for other_h in &holes {
+            // Earlier holes and their bridges are already in `outer`. Rechecking
+            // those rings here would count contact at a valid bridge endpoint
+            // as an obstruction, making interior rows of a hole array unreachable.
+            for other_h in &holes[hole_idx..] {
                 for k in 0..other_h.len() {
-                    let a = other_h[k].0;
-                    let b = other_h[(k + 1) % other_h.len()].0;
-                    if (a.x - hp.x).hypot(a.y - hp.y) <= p.solver()
-                        || (b.x - hp.x).hypot(b.y - hp.y) <= p.solver()
-                    {
+                    let (a, a_id) = other_h[k];
+                    let (b, b_id) = other_h[(k + 1) % other_h.len()];
+                    if a_id == hole[hm].1 || b_id == hole[hm].1 {
                         continue;
                     }
                     if segments_properly_intersect_or_touch(hp, op, a, b, p.solver()) {
@@ -1230,6 +1239,118 @@ fn stitch_periodic_rings(lower: &[usize], upper: &[usize], tris: &mut Vec<[usize
     }
 }
 
+/// A cylindrical wall can terminate in a sequence of arcs, axial steps or
+/// oblique sections. Each boundary winds once around the axis and has no
+/// enclosed area on its own in the unwrapped chart. Join the *existing* edge
+/// samples in angular order. A valid strip uses every boundary segment exactly
+/// once and the two copies of the seam have the same pair of mesh indices.
+fn stitch_cylinder_band(
+    mut lower: Vec<(Point2, usize)>,
+    mut upper: Vec<(Point2, usize)>,
+    surface: &Surface,
+    same_as_surf: bool,
+    chord: f64,
+    p: &Precision,
+    mesh: &mut Tessellation,
+) -> Result<()> {
+    // Lower runs in increasing u. Reflect v for an inward-facing cylinder so
+    // that positive UV orientation always agrees with the material boundary.
+    let mut residual = 0.0_f64;
+    for (uv, id) in lower.iter_mut().chain(&mut upper) {
+        let (pt, err) = eval_surface_point(surface, uv.x, uv.y, p)?;
+        residual = residual.max((pt.distance(mesh.vertices[*id]) + err).next_up());
+        if !same_as_surf {
+            uv.y = -uv.y;
+        }
+    }
+    upper.reverse();
+    // Start inside a run of arcs, away from vertical notches. Choosing the
+    // original first fin could force the seam to coincide with an axial edge.
+    let margin = |row: &[(Point2, usize)], i: usize| {
+        let n = row.len();
+        let prev = row[(i + n - 1) % n].0.x - if i == 0 { TAU } else { 0.0 };
+        let next = row[(i + 1) % n].0.x + if i + 1 == n { TAU } else { 0.0 };
+        (row[i].0.x - prev).min(next - row[i].0.x)
+    };
+    let k = (0..lower.len())
+        .max_by(|&i, &j| margin(&lower, i).total_cmp(&margin(&lower, j)))
+        .ok_or_else(|| Error::degenerate("empty lower cylinder boundary"))?;
+    for (uv, _) in &mut lower[..k] {
+        uv.x += TAU;
+    }
+    lower.rotate_left(k);
+    let start = lower[0].0.x;
+    let shift = |u: f64| ((start - u) / TAU).round() * TAU;
+    let angular_distance = |u: f64| (u + shift(u) - start).abs();
+    let seam = (0..upper.len())
+        .filter(|&i| {
+            (Interval::point(margin(&upper, i)) - Interval::point(p.angular())).sign()
+                == Some(Sign::Positive)
+        })
+        .min_by(|&i, &j| angular_distance(upper[i].0.x).total_cmp(&angular_distance(upper[j].0.x)))
+        .ok_or_else(|| Error::unsupported("no interior cylinder seam"))?;
+    let delta = shift(upper[seam].0.x);
+    for (k, (uv, _)) in upper.iter_mut().enumerate() {
+        uv.x += delta + if k < seam { TAU } else { 0.0 };
+    }
+    upper.rotate_left(seam);
+    for row in [&mut lower, &mut upper] {
+        let (first, id) = row[0];
+        row.push((Point2::new(first.x + TAU, first.y), id));
+    }
+    // On a cylinder only the angular second derivative is nonzero. Bound
+    // every triangle by its actual span, including mismatched seam angles.
+    let h = surface_second_deriv_bounds(surface, ParamRange::FULL_TURN, ParamRange::FULL_TURN)?;
+    // A greedy merge alone can strand a vertical step directly above a vertex
+    // on the other row. Each state is a possible connecting edge (i, j).
+    // Backtrack on failed diagonals and never revisit a rejected state.
+    let mut path = Vec::with_capacity(lower.len() + upper.len());
+    let mut rejected = BTreeSet::new();
+    let (mut i, mut j) = (0, 0);
+    while i + 1 < lower.len() || j + 1 < upper.len() {
+        let (a, ia) = lower[i];
+        let (b, ib) = upper[j];
+        let candidate = |&(c, ic): &(Point2, usize), next| {
+            if rejected.contains(&next) || orient2d(a, c, b) != Some(Sign::Positive) {
+                return None;
+            }
+            let du = (a.x.max(b.x).max(c.x) - a.x.min(b.x).min(c.x)).next_up();
+            let bound = (taylor_patch_bound(h, du, 0.0) + residual).next_up();
+            (bound <= chord).then_some((c.x, next, [ia, ic, ib], bound))
+        };
+        let step = [
+            lower.get(i + 1).and_then(|q| candidate(q, (i + 1, j))),
+            upper.get(j + 1).and_then(|q| candidate(q, (i, j + 1))),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, next, tri, bound)) = step {
+            path.push(((i, j), tri, bound));
+            (i, j) = next;
+        } else {
+            rejected.insert((i, j));
+            if rejected.len() > 64 * (lower.len() + upper.len()) {
+                return Err(Error::new(
+                    ErrorCode::CapacityExceeded,
+                    "cylinder strip search budget exceeded",
+                ));
+            }
+            (i, j) = path
+                .pop()
+                .ok_or_else(|| {
+                    Error::unsupported("no positive cylinder strip within the chord budget")
+                })?
+                .0;
+        }
+    }
+    for (_, triangle, bound) in path {
+        mesh.interpolation_bound = mesh.interpolation_bound.max(bound);
+        mesh.triangles.push(triangle);
+    }
+    Ok(())
+}
+
 fn tessellate_periodic_ring_band(
     model: &Model,
     face_id: FaceId,
@@ -1261,52 +1382,93 @@ fn tessellate_periodic_ring_band(
     }
 
     let mut rings_info = Vec::with_capacity(face.loops.len());
+    let cylinder_band = matches!(surface, Surface::Cylinder(_)) && face.loops.len() == 2;
+    let mut cylinder_rows = Vec::new();
     for &lid in &face.loops {
-        let fins = &model.loop_(lid)?.fins;
-        if fins.len() != 1 {
+        let mut fins = model.loop_(lid)?.fins.clone();
+        if !cylinder_band && fins.len() != 1 {
             return Ok(false);
         }
-        let fin_id = fins[0];
-        let fin = model.fin(fin_id)?;
-        let Some(dedge @ DiscretizedEdge::Ring { .. }) = edge_map.get(&fin.edge) else {
-            return Ok(false);
-        };
-        let traverse_fwd = (fin.sense == Sense::Positive) == out;
+        if !out {
+            fins.reverse();
+        }
         let mut prev_u = None;
-        let samples = fin_uv_samples(
-            model,
-            surface,
-            fin_id,
-            traverse_fwd,
-            dedge,
-            &mesh.vertices,
-            &mut prev_u,
-        )?;
+        let mut samples = Vec::new();
+        for fin_id in fins {
+            let fin = model.fin(fin_id)?;
+            let dedge = edge_map
+                .get(&fin.edge)
+                .ok_or_else(|| Error::internal("missing discretized edge"))?;
+            if !cylinder_band && !matches!(dedge, DiscretizedEdge::Ring { .. }) {
+                return Ok(false);
+            }
+            samples.extend(fin_uv_samples(
+                model,
+                surface,
+                fin_id,
+                (fin.sense == Sense::Positive) == out,
+                dedge,
+                &mesh.vertices,
+                &mut prev_u,
+            )?);
+        }
         if samples.len() < 4 {
             return Ok(false);
         }
-        let v_first = samples[0].0.y;
-        if samples
-            .iter()
-            .any(|(uv, _)| (uv.y - v_first).abs() > p.default_local() * 16.0)
+        // Each successive sample is unwrapped relative to its predecessor.
+        // A single winding leaves the last sample within half a turn of u0 ± τ.
+        let span =
+            Interval::point(samples[samples.len() - 1].0.x) - Interval::point(samples[0].0.x);
+        let winding = if (span - Interval::point(PI)).sign() == Some(Sign::Positive)
+            && (span - Interval::point(3.0 * PI)).sign() == Some(Sign::Negative)
         {
-            return Ok(false);
-        }
-        let du_total = (samples.last().map_or(0.0, |s| s.0.x) - samples[0].0.x).abs();
-        if du_total < PI {
-            return Ok(false);
-        }
-        let du_sign = if samples[1].0.x >= samples[0].0.x {
             1.0
-        } else {
+        } else if (span + Interval::point(PI)).sign() == Some(Sign::Negative)
+            && (span + Interval::point(3.0 * PI)).sign() == Some(Sign::Positive)
+        {
             -1.0
+        } else {
+            return Ok(false);
         };
+        if cylinder_band {
+            cylinder_rows.push((winding, samples));
+            continue;
+        }
+        let v_first = samples[0].0.y;
+        if samples.iter().any(|(uv, _)| {
+            let mut dv = uv.y - v_first;
+            if matches!(surface, Surface::Torus(_)) {
+                dv -= (dv / TAU).round() * TAU;
+            }
+            dv.abs() > p.default_local() * 16.0
+        }) {
+            return Ok(false);
+        }
         rings_info.push(RingLoopInfo {
             ccw_verts: samples.iter().map(|s| s.1).collect(),
             u0: samples[0].0.x,
-            du_sign,
+            du_sign: winding,
             v_const: v_first,
         });
+    }
+
+    let same_as_surf = (face.sense == Sense::Positive) == out;
+    if cylinder_band {
+        let mut rows = cylinder_rows.into_iter();
+        let (Some((wa, a)), Some((wb, b))) = (rows.next(), rows.next()) else {
+            return Err(Error::internal("missing cylinder boundary"));
+        };
+        let (lower, upper) = match (Interval::point(wa).sign(), Interval::point(wb).sign()) {
+            (Some(Sign::Positive), Some(Sign::Negative)) => (a, b),
+            (Some(Sign::Negative), Some(Sign::Positive)) => (b, a),
+            _ => {
+                return Err(Error::degenerate(
+                    "cylindrical band windings must be opposite",
+                ));
+            }
+        };
+        stitch_cylinder_band(lower, upper, surface, same_as_surf, chord, p, mesh)?;
+        return Ok(true);
     }
 
     let budget = chord * 0.45;
@@ -1314,6 +1476,18 @@ fn tessellate_periodic_ring_band(
         // Opposite angular directions required for a valid band
         if rings_info[0].du_sign * rings_info[1].du_sign > 0.0 {
             return Ok(false);
+        }
+        if matches!(surface, Surface::Torus(_)) {
+            // On a torus both parameters wrap. The first loop's winding and
+            // the face sense determine which of the two v intervals is material.
+            let v0 = rings_info[0].v_const;
+            let dir = if same_as_surf {
+                rings_info[0].du_sign
+            } else {
+                -rings_info[0].du_sign
+            };
+            let span = ((rings_info[1].v_const - v0) * dir).rem_euclid(TAU);
+            rings_info[1].v_const = v0 + dir * span;
         }
         let r0 = &rings_info[0];
         let r1 = &rings_info[1];
@@ -1625,7 +1799,24 @@ fn tessellate_trimmed_curved_face(
         return tessellate_closed_loopless(surface, same_as_surf, chord, p, mesh);
     }
 
-    if tessellate_periodic_ring_band(model, face_id, surface, out, chord, edge_map, mesh)? {
+    // A translated circular arc has constant v along each cap. Projecting
+    // samples independently can turn roundoff in v into tiny ears spanning
+    // most of the arc. Use the exact generating parameters when available.
+    if let Surface::Cylinder(c) = surface
+        && let [lid] = face.loops[..]
+        && model.loop_(lid)?.fins.len() == 4
+    {
+        let profile = Curve::Circle(gensolid_geom::Circle::new(*c.frame(), c.radius(), p)?);
+        match swept::tessellate(model, face_id, &profile, c.frame().z(), out, edge_map, mesh) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.code() == ErrorCode::Unsupported => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    if torus::band(model, face_id, surface, out, chord, edge_map, mesh)?
+        || tessellate_periodic_ring_band(model, face_id, surface, out, chord, edge_map, mesh)?
+    {
         for &lid in &face.loops {
             for &fin_id in &model.loop_(lid)?.fins {
                 if let Some(de) = edge_map.get(&model.fin(fin_id)?.edge) {
@@ -1971,7 +2162,9 @@ fn tessellate_trimmed_curved_face(
             );
             let est = taylor_patch_bound(h, tri_du, tri_dv)
                 .max((surf_c.distance(bary_c) * 1.5).next_up());
-            mesh.interpolation_bound = mesh.interpolation_bound.max(est.min(chord * 0.9));
+            // A refinement limit must not make an oversized triangle appear
+            // certified. Let the body-level chord check reject an overrun.
+            mesh.interpolation_bound = mesh.interpolation_bound.max(est);
             let ma = local_to_mesh[a];
             let mb = local_to_mesh[b];
             let mc = local_to_mesh[c];
@@ -1991,6 +2184,28 @@ fn outer_pts_slice(v: &[(usize, f64, Vec<Point2>)]) -> &[(usize, f64, Vec<Point2
 /// curved analytic faces, ring edges, closed loop-less spheres/tori, and trimmed/freeform
 /// `BSurface` faces) into a crack-free triangle [`Tessellation`] within `chord`.
 pub fn body_tessellate(model: &Model, body: BodyId, chord: Tolerance) -> Result<Tessellation> {
+    tessellate_body(model, body, chord, None)
+}
+
+/// As [`body_tessellate`], also returning the polyline segments of the
+/// body's original topological edges. Both lines and triangles index the
+/// same vertex array. Interior triangulation diagonals are excluded.
+pub fn body_tessellate_with_edges(
+    model: &Model,
+    body: BodyId,
+    chord: Tolerance,
+) -> Result<(Tessellation, Vec<[usize; 2]>)> {
+    let mut segments = Vec::new();
+    let mesh = tessellate_body(model, body, chord, Some(&mut segments))?;
+    Ok((mesh, segments))
+}
+
+fn tessellate_body(
+    model: &Model,
+    body: BodyId,
+    chord: Tolerance,
+    segments: Option<&mut Vec<[usize; 2]>>,
+) -> Result<Tessellation> {
     let p = model.precision();
     let chord_val = Tolerance::new(chord.value(), p)?.value();
     let kind = model.body(body)?.kind;
@@ -2059,6 +2274,17 @@ pub fn body_tessellate(model: &Model, body: BodyId, chord: Tolerance) -> Result<
             Surface::Plane(pl) => {
                 tessellate_planar_face(model, fid, pl, out, same_as_surf, &edge_map, &mut mesh)?;
             }
+            Surface::Swept(section) => {
+                swept::tessellate(
+                    model,
+                    fid,
+                    model.geom().curve(section.profile)?,
+                    section.direction,
+                    out,
+                    &edge_map,
+                    &mut mesh,
+                )?;
+            }
             _ => {
                 tessellate_trimmed_curved_face(
                     model,
@@ -2082,6 +2308,18 @@ pub fn body_tessellate(model: &Model, body: BodyId, chord: Tolerance) -> Result<
             "local B-rep tolerance exceeds requested mesh chord budget",
         ));
     }
+    if let Some(segments) = segments {
+        for edge in edge_map.values() {
+            let (verts, closed) = match edge {
+                DiscretizedEdge::Bounded { verts, .. } => (verts, false),
+                DiscretizedEdge::Ring { verts, .. } => (verts, true),
+            };
+            segments.extend(verts.windows(2).map(|a| [a[0], a[1]]));
+            if closed && let (Some(&a), Some(&b)) = (verts.last(), verts.first()) {
+                segments.push([a, b]);
+            }
+        }
+    }
     Ok(mesh)
 }
 
@@ -2101,6 +2339,123 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    fn check_directed_boundary(tris: &[[usize; 3]], loops: &[Vec<(Point2, usize)>]) {
+        let mut counts = BTreeMap::<(usize, usize), usize>::new();
+        for &[a, b, c] in tris {
+            for pair in [(a, b), (b, c), (c, a)] {
+                assert_eq!(counts.insert(pair, 1), None, "duplicate edge {pair:?}");
+            }
+        }
+        for ring in loops {
+            for i in 0..ring.len() {
+                let a = ring[i].1;
+                let b = ring[(i + 1) % ring.len()].1;
+                assert_eq!(counts.remove(&(a, b)), Some(1));
+            }
+        }
+        for &(a, b) in counts.keys() {
+            assert_ne!(a, b);
+            assert!(counts.contains_key(&(b, a)), "unpaired edge {a} -> {b}");
+        }
+    }
+
+    #[test]
+    fn interior_holes_can_bridge_to_previously_spliced_rings() {
+        let p = Precision::DEFAULT;
+        let mut points = Vec::new();
+        let mut node = |x, y| {
+            let q = Point2::new(x, y);
+            points.push(q);
+            (q, points.len() - 1)
+        };
+        let mut loops = vec![vec![node(0., 0.), node(4., 0.), node(4., 4.), node(0., 4.)]];
+        for i in 0..4 {
+            for j in 0..4 {
+                let (x, y) = (f64::from(i) + 0.5, f64::from(j) + 0.5);
+                loops.push(
+                    (0..16)
+                        .map(|k| {
+                            let (s, c) = (-TAU * f64::from(k) / 16.).sin_cos();
+                            node(x + 0.3 * c, y + 0.3 * s)
+                        })
+                        .collect(),
+                );
+            }
+        }
+        let tris =
+            triangulate_polygon_with_holes(loops[0].clone(), loops[1..].to_vec(), &p).unwrap();
+        assert_eq!(tris.len(), points.len() + 2 * (loops.len() - 1) - 2);
+        check_directed_boundary(&tris, &loops);
+        for [a, b, c] in tris {
+            assert_eq!(
+                orient2d(points[a], points[b], points[c]),
+                Some(Sign::Positive)
+            );
+        }
+    }
+
+    #[test]
+    fn cylinder_strip_preserves_axial_steps_and_rejects_excessive_sagitta() {
+        let p = Precision::DEFAULT;
+        let surface =
+            Surface::Cylinder(gensolid_geom::Cylinder::new(Frame::WORLD, 1., &p).unwrap());
+        let mut mesh = Tessellation {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+            interpolation_bound: 0.,
+            vertex_roundoff_bound: 0.,
+        };
+        let mut node = |k: i32, height| {
+            let u = f64::from(k) * TAU / 16.;
+            mesh.vertices
+                .push(eval_surface_point(&surface, u, height, &p).unwrap().0);
+            (Point2::new(u, height), mesh.vertices.len() - 1)
+        };
+        let lower: Vec<_> = (0..16).map(|k| node(k, 0.)).collect();
+        let mut upper = Vec::new();
+        for k in (-15..=0).rev() {
+            upper.push(node(k, if (-8..0).contains(&k) { 1. } else { 2. }));
+            if k == 0 || k == -8 {
+                upper.push(node(k, if k == 0 { 1. } else { 2. }));
+            }
+        }
+        let chord = TAU.powi(2) / (8. * 16. * 16.);
+        assert!(
+            stitch_cylinder_band(
+                lower.clone(),
+                upper.clone(),
+                &surface,
+                true,
+                chord / 2.,
+                &p,
+                &mut mesh
+            )
+            .is_err()
+        );
+        assert!(mesh.triangles.is_empty());
+        let budget = 4. * chord + p.linear();
+        stitch_cylinder_band(
+            lower.clone(),
+            upper.clone(),
+            &surface,
+            true,
+            budget,
+            &p,
+            &mut mesh,
+        )
+        .unwrap();
+        assert_eq!(mesh.triangles.len(), lower.len() + upper.len());
+        assert!(mesh.deviation_bound() <= budget);
+        check_directed_boundary(&mesh.triangles, &[lower, upper]);
+        for &[a, b, c] in &mesh.triangles {
+            let [a, b, c] = [a, b, c].map(|i| mesh.vertices[i]);
+            let n = (b - a).cross(c - a);
+            let dot = Interval::point(n.x) * Interval::point(a.x)
+                + Interval::point(n.y) * Interval::point(a.y);
+            assert_eq!(dot.sign(), Some(Sign::Positive));
+        }
+    }
 
     fn assert_watertight_manifold_and_volume(
         model: &Model,
@@ -2135,6 +2490,28 @@ mod tests {
             "mesh_vol={mesh_vol} vs exact={}",
             exact.volume
         );
+    }
+
+    #[test]
+    fn ring_segments_share_the_closed_mesh_and_omit_interior_diagonals() -> Result<()> {
+        let p = Precision::DEFAULT;
+        let mut model = Model::new(p);
+        let body = body_create_solid_cylinder(&mut model, 1., 2., &Frame::WORLD)?;
+        let (mesh, lines) = body_tessellate_with_edges(&model, body, Tolerance::new(0.02, &p)?)?;
+        let mut directed = BTreeSet::new();
+        for &[a, b, c] in &mesh.triangles {
+            directed.extend([(a, b), (b, c), (c, a)]);
+        }
+        let mut degree = vec![0; mesh.vertices.len()];
+        assert_eq!(lines.len(), mesh.vertices.len());
+        for [i, j] in lines {
+            assert!(directed.contains(&(i, j)) && directed.contains(&(j, i)));
+            assert!((mesh.vertices[i].z - mesh.vertices[j].z).abs() <= p.linear());
+            degree[i] += 1;
+            degree[j] += 1;
+        }
+        assert!(degree.iter().all(|&n| n == 2));
+        Ok(())
     }
 
     #[test]

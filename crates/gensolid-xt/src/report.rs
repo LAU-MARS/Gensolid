@@ -52,6 +52,7 @@ pub fn validity_report(input: &str) -> XtValidityReport {
     if let Ok(file) = read_text(input)
         && let Some(schema) = &file.schema
         && schema != crate::schema::ABC_KEY
+        && schema != crate::automate::KEY
         && let Ok(key) = parasolid_core::SchemaKey::parse(schema)
         && let Ok(registry) = parasolid_core::BuiltinProfileRegistry::compiled()
         && registry.provider_for_key(&key).is_none()

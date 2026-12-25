@@ -7,7 +7,7 @@ mod trimmed;
 
 pub use patch::surface_tessellate_patch;
 pub use planar::body_tessellate_planar;
-pub use trimmed::body_tessellate;
+pub use trimmed::{body_tessellate, body_tessellate_with_edges};
 
 use gensolid_math::Point3;
 

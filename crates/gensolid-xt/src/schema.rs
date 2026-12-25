@@ -1,10 +1,10 @@
-//! Exact ABC/Onshape 30.1 embedded-schema adapter.
+//! Exact Onshape embedded-schema adapters for ABC and AutoMate.
 //!
 //! Wire definitions come from the pinned MIT/Apache-2.0 `parasolid-core` 0.3.7
 //! dependency. Semantic roles and the 13006 type-table bound are checked against
 //! Siemens' public JT v10 Rev-B, Appendix E.2 and E.5--E.7:
 //! <https://www.plm.automation.siemens.com/en_us/Images/JT-v10-file-format-reference-rev-B_tcm1023-233786.pdf>.
-//! Only the exact key found in the public ABC sample is enabled. Embedded edits
+//! Each provider accepts one exact observed transmit key. Embedded edits
 //! must copy every semantic field from the reviewed base; input names never
 //! grant a newly inserted field a topology or geometry role.
 
@@ -21,18 +21,26 @@ const BASE: &str = "13006";
 // Siemens Appendix E.6 lists the 13006 node-type table through HELIX_SU_FORM (184).
 const BASE_TYPE_BOUND: u16 = 184;
 
-pub(crate) struct AbcSchema {
+pub(crate) struct EmbeddedSchema {
+    key: &'static str,
     definitions: BTreeMap<u16, TypeDefinition>,
     semantic_fields: BTreeMap<u16, BTreeSet<String>>,
 }
 
-impl AbcSchema {
-    pub(crate) fn new() -> Result<Self> {
+impl EmbeddedSchema {
+    pub(crate) fn abc() -> Result<Self> {
         let profile = parasolid_core::schema::profiles::onshape_sch13006()
             .map_err(super::import::parser_error)?;
+        Ok(Self::from_13006(ABC_KEY, profile.definitions()))
+    }
+
+    pub(crate) fn from_13006<'a>(
+        key: &'static str,
+        types: impl IntoIterator<Item = &'a TypeDefinition>,
+    ) -> Self {
         let mut definitions = BTreeMap::new();
         let mut semantic_fields = BTreeMap::new();
-        for original in profile.definitions() {
+        for original in types {
             let mut definition = original.clone();
             let mut roles = BTreeSet::new();
             if let Some(name) = type_role(definition.node_type) {
@@ -47,10 +55,11 @@ impl AbcSchema {
             semantic_fields.insert(definition.node_type, roles);
             definitions.insert(definition.node_type, definition);
         }
-        Ok(Self {
+        Self {
+            key,
             definitions,
             semantic_fields,
-        })
+        }
     }
 
     /// Prevent deleted, inserted or duplicate input fields from impersonating a base role.
@@ -60,6 +69,11 @@ impl AbcSchema {
             let Some(base) = self.definitions.get(&kind) else {
                 continue;
             };
+            if kind == 67 && resolution.definition.source != SchemaSource::EmbeddedUnchanged {
+                return Err(Error::unimplemented(
+                    "edited XT sweep declarations are unsupported",
+                ));
+            }
             let roles = self
                 .semantic_fields
                 .get(&kind)
@@ -115,7 +129,7 @@ impl AbcSchema {
     }
 
     /// These body extensions describe geometry the face-only target cannot retain.
-    /// The reviewed ABC parts transmit null pointers for them. A file with the
+    /// The reviewed parts transmit null pointers for them. A file with the
     /// same key but convergent or nested-body data must not become a partial solid.
     pub(crate) fn audit_nodes(&self, nodes: &[RawNode]) -> Result<()> {
         for node in nodes.iter().filter(|node| node.node_type == 12) {
@@ -142,9 +156,35 @@ impl AbcSchema {
         }
         Ok(())
     }
+
+    /// The named mapper also identifies geometry by its field names. A new node
+    /// named BODY, or metadata declaring owner/next/previous fields, cannot acquire
+    /// topology through a name supplied by the stream. Audit before hiding fields
+    /// so that non-null body extensions are still rejected.
+    pub(crate) fn prepare(
+        &self,
+        resolutions: &[SchemaResolution],
+        nodes: &mut [RawNode],
+    ) -> Result<()> {
+        self.audit(resolutions)?;
+        self.audit_nodes(nodes)?;
+        for node in nodes {
+            let roles = self.semantic_fields.get(&node.node_type);
+            if node.definition.source == SchemaSource::EmbeddedFull
+                || type_role(node.node_type).is_none()
+            {
+                node.definition.name = format!("XT_EXTENSION_{}", node.node_type);
+                node.fields.clear();
+                continue;
+            }
+            node.fields
+                .retain(|field| roles.is_some_and(|roles| roles.contains(&field.definition.name)));
+        }
+        Ok(())
+    }
 }
 
-impl SchemaProvider for AbcSchema {
+impl SchemaProvider for EmbeddedSchema {
     fn contains_schema(&self, schema: &str) -> bool {
         schema == BASE
     }
@@ -162,7 +202,9 @@ impl SchemaProvider for AbcSchema {
         if let Some(definition) = self.definitions.get(&kind) {
             return SchemaTypeLookup::Defined(definition);
         }
-        if kind > BASE_TYPE_BOUND {
+        // The 13006 membership audit in parasolid-core's Onshape compound
+        // profile also identifies 176 as absent (a multipart transmit block).
+        if kind > BASE_TYPE_BOUND || (self.key == crate::automate::KEY && kind == 176) {
             SchemaTypeLookup::Absent
         } else {
             SchemaTypeLookup::PresentUnsupported
@@ -170,7 +212,7 @@ impl SchemaProvider for AbcSchema {
     }
 
     fn supports_schema_key(&self, key: &SchemaKey) -> bool {
-        key.raw() == ABC_KEY
+        key.raw() == self.key
     }
 }
 
@@ -197,6 +239,8 @@ fn type_role(kind: u16) -> Option<&'static str> {
         51 => "CYLINDER",
         52 => "CONE",
         53 => "SPHERE",
+        54 => "TORUS",
+        67 => "SWEPT_SURF",
         124 => "B_SURFACE",
         126 => "NURBS_SURF",
         127 => "KNOT_MULT",
@@ -211,7 +255,7 @@ fn type_role(kind: u16) -> Option<&'static str> {
 
 /// Adapter names are independent of input-declared extension names.
 fn field_role(kind: u16, name: &str) -> Option<&'static str> {
-    let geometry = matches!(kind, 30..=32 | 38 | 50..=53 | 124 | 133 | 134 | 137);
+    let geometry = matches!(kind, 30..=32 | 38 | 50..=54 | 67 | 124 | 133 | 134 | 137);
     if geometry {
         let common = match name {
             "local_id" => Some("node_id"),
@@ -270,15 +314,18 @@ fn field_role(kind: u16, name: &str) -> Option<&'static str> {
         (19, "region_kind") => "type",
         (29, "position") | (30 | 50..=52, "origin") => "pvec",
         (30, "tangent") => "direction",
-        (31 | 32 | 53, "center") => "centre",
-        (31 | 32 | 50..=53, "x_direction") => "x_axis",
+        (31 | 32 | 53 | 54, "center") => "centre",
+        (31 | 32 | 50..=54, "x_direction") => "x_axis",
         (31 | 32 | 50, "normal") => "normal",
         (31 | 51..=53, "radius") => "radius",
-        (32, "major_radius") => "major_radius",
-        (32, "minor_radius") => "minor_radius",
-        (51..=53, "axis") => "axis",
+        (32 | 54, "major_radius") => "major_radius",
+        (32 | 54, "minor_radius") => "minor_radius",
+        (51..=54, "axis") => "axis",
         (52, "sin_half_angle") => "sin_half_angle",
         (52, "cos_half_angle") => "cos_half_angle",
+        (67, "profile_curve") => "section",
+        (67, "sweep_direction") => "sweep",
+        (67, "scale") => "scale",
         (38, "supporting_surfaces") => "surface",
         (38, "chart_ref") => "chart",
         (38, "start_limit") => "start",
@@ -342,7 +389,7 @@ mod tests {
     use parasolid_core::{FieldDefinition, FieldType};
 
     fn body_delta(insert_name: &str, replace_region: bool) -> SchemaResolution {
-        let provider = AbcSchema::new().unwrap();
+        let provider = EmbeddedSchema::abc().unwrap();
         let mut definition = provider.definitions[&12].clone();
         let original = definition.fields.clone();
         let extra = FieldDefinition {
@@ -381,7 +428,7 @@ mod tests {
 
     #[test]
     fn embedded_roles_require_copied_base_fields() {
-        let provider = AbcSchema::new().unwrap();
+        let provider = EmbeddedSchema::abc().unwrap();
         assert!(provider.audit(&[body_delta("metadata", false)]).is_ok());
         assert!(provider.audit(&[body_delta("region", false)]).is_err());
         assert!(provider.audit(&[body_delta("metadata", true)]).is_err());
@@ -389,7 +436,7 @@ mod tests {
 
     #[test]
     fn partial_base_does_not_claim_unknown_types_are_absent() {
-        let provider = AbcSchema::new().unwrap();
+        let provider = EmbeddedSchema::abc().unwrap();
         assert!(matches!(
             provider.lookup_type(BASE, 12),
             SchemaTypeLookup::Defined(_)

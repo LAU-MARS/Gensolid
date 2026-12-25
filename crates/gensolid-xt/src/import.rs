@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashSet};
 use gensolid_check::{CheckOptions, Report, check_body};
 use gensolid_core::{Error, ErrorCode, Precision, Result, Tolerance};
 use gensolid_geom::{
-    BCurve, BSurface, Circle, Cone, Curve, Cylinder, Ellipse, Line, Plane, Sphere, Surface, Torus,
+    BCurve, BSurface, Circle, Cone, Curve, Cylinder, Ellipse, Line, Plane, Sphere, Surface, Swept,
+    Torus,
 };
 use gensolid_math::{Frame, Point3, Vec3};
 use gensolid_topo::{
@@ -39,6 +40,11 @@ pub(crate) struct Decoded {
     pub model: Model,
     pub bodies: Vec<BodyId>,
     pub reports: Vec<Report>,
+}
+
+pub(crate) struct Source {
+    brep: BrepModel,
+    sweeps: crate::automate::Sweeps,
 }
 
 pub(crate) struct Header {
@@ -136,41 +142,40 @@ pub(crate) fn source_with_provider<P: SchemaProvider>(
     }
 }
 
-pub(crate) fn source_builtin(input: &[u8], header: &Header) -> Result<BrepModel> {
-    if header.schema == crate::schema::ABC_KEY {
-        let provider = crate::schema::AbcSchema::new()?;
+pub(crate) fn source_builtin(input: &[u8], header: &Header) -> Result<Source> {
+    let embedded = match header.schema.as_str() {
+        crate::schema::ABC_KEY => Some(crate::schema::EmbeddedSchema::abc()?),
+        crate::automate::KEY => Some(crate::automate::schema()?),
+        _ => None,
+    };
+    if let Some(provider) = embedded {
         if header.binary {
             let mut document =
                 parasolid_core::parse_xb(input, &provider, DocumentLimits::default())
                     .map_err(parser_error)?;
-            provider.audit(&document.schemas)?;
-            provider.audit_nodes(&document.nodes)?;
-            for node in &mut document.nodes {
-                if node.definition.source == parasolid_core::SchemaSource::EmbeddedFull {
-                    // A newly declared metadata node cannot acquire a base B-rep role
-                    // merely by using a name such as BODY or FACE in the input.
-                    node.definition.name = format!("XT_EXTENSION_{}", node.node_type);
-                }
-            }
-            return source::map_xb_brep(&document).map_err(parser_error);
+            provider.prepare(&document.schemas, &mut document.nodes)?;
+            return Ok(Source {
+                brep: source::map_xb_brep(&document).map_err(parser_error)?,
+                sweeps: crate::automate::Sweeps::read(&document.nodes)?,
+            });
         }
         let mut document = parasolid_core::parse_xt(input, &provider, DocumentLimits::default())
             .map_err(parser_error)?;
-        provider.audit(&document.schemas)?;
-        provider.audit_nodes(&document.nodes)?;
-        for node in &mut document.nodes {
-            if node.definition.source == parasolid_core::SchemaSource::EmbeddedFull {
-                node.definition.name = format!("XT_EXTENSION_{}", node.node_type);
-            }
-        }
-        return source::map_xt_brep(&document).map_err(parser_error);
+        provider.prepare(&document.schemas, &mut document.nodes)?;
+        return Ok(Source {
+            brep: source::map_xt_brep(&document).map_err(parser_error)?,
+            sweeps: crate::automate::Sweeps::read(&document.nodes)?,
+        });
     }
     let key = SchemaKey::parse(&header.schema).map_err(parser_error)?;
     let registry = BuiltinProfileRegistry::compiled().map_err(parser_error)?;
     let provider = registry.provider_for_key(&key).ok_or_else(|| Error::unimplemented(format!(
         "schema {} has no registered decoder; no body was built or checked; supply an exact schema provider", header.schema
     )))?;
-    source_with_provider(input, header, &provider)
+    Ok(Source {
+        brep: source_with_provider(input, header, &provider)?,
+        sweeps: Default::default(),
+    })
 }
 
 /// Imports text (`.x_t`) or neutral binary (`.x_b`) with a reviewed exact built-in schema.
@@ -194,11 +199,14 @@ pub fn read_bytes_with_schema<P: SchemaProvider>(
     provider: &P,
 ) -> Result<XtImport> {
     let header = inspect(input)?;
-    let source = source_with_provider(input, &header, provider)?;
+    let source = Source {
+        brep: source_with_provider(input, &header, provider)?,
+        sweeps: Default::default(),
+    };
     finish(source, precision)
 }
 
-fn finish(source: BrepModel, precision: Precision) -> Result<XtImport> {
+fn finish(source: Source, precision: Precision) -> Result<XtImport> {
     let decoded = map_model(&source, precision)?;
     for (index, report) in decoded.reports.iter().enumerate() {
         if !report.is_valid() {
@@ -218,7 +226,7 @@ fn finish(source: BrepModel, precision: Precision) -> Result<XtImport> {
     Ok(XtImport {
         model: decoded.model,
         bodies: decoded.bodies,
-        schema: source.schema_key,
+        schema: source.brep.schema_key,
     })
 }
 
@@ -502,13 +510,9 @@ fn surface(source: &source::SurfaceGeometry, precision: &Precision) -> Result<Su
     }
 }
 
-pub(crate) fn map_model(source: &BrepModel, precision: Precision) -> Result<Decoded> {
-    if !source.complete {
-        return Err(Error::unimplemented(format!(
-            "incomplete XT source mapping: {:?}",
-            source.diagnostics
-        )));
-    }
+pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded> {
+    let source = &input.brep;
+    let sweeps = input.sweeps.resolve(source, &precision)?;
     if source.bodies.is_empty() {
         return Err(Error::parse("XT contains no bodies"));
     }
@@ -557,7 +561,13 @@ pub(crate) fn map_model(source: &BrepModel, precision: Precision) -> Result<Deco
     let mut surfaces = BTreeMap::new();
     let mut surface_senses = BTreeMap::new();
     for geometry in &source.surfaces {
-        let id = raw.geom_mut().add_surface(surface(geometry, &precision)?)?;
+        let carrier = if let Some(&(profile, direction)) = sweeps.get(&geometry.id) {
+            let section = lookup(&curves, profile, "sweep section")?;
+            Surface::Swept(Swept::new(section, direction, &precision)?)
+        } else {
+            surface(geometry, &precision)?
+        };
+        let id = raw.geom_mut().add_surface(carrier)?;
         surfaces.insert(geometry.id, id);
         surface_senses.insert(geometry.id, sense(geometry.sense)?);
     }

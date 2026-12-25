@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoMate 零件库 · Gensolid</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+ <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.3"/><path d="m16 16 5 5"/></symbol>
+ <symbol id="i-dl" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+ <symbol id="i-open" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+ <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+ <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+ <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+ <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+ <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
+ <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H4v12h1"/></symbol>
+ <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5"/></symbol>
+ <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M3 6h2c5 0 9 12 14 12h2m-3-3 3 3-3 3M3 18h2q2 0 5-4m4-5q2-3 5-3h2m-3-3 3 3-3 3"/></symbol>
+</svg>
+<header>
+ <div class="brand"><svg width="33" height="36" viewBox="0 0 32 36" aria-hidden="true"><path d="m16 1 14 8-14 8L2 9Z" fill="#5c9afa"/><path d="m2 11 13 7.5V35L2 27Z" fill="#1d62db"/><path d="m30 11-13 7.5V35l13-8V17l-7 4v4l3-1.7V25l-5 3V21l9-5Z" fill="#143f97"/></svg>Gensolid</div>
+ <span class="divider"></span><h1>AutoMate <span>零件库</span></h1>
+ <a class="source" href="https://zenodo.org/records/7776208" target="_blank" rel="noopener noreferrer">数据来源 <svg><use href="#i-open"/></svg></a>
+</header>
+<main>
+ <aside>
+  <div class="lib-head"><strong>浏览零件</strong><span id="count"></span>
+   <button class="text-btn" id="random"><svg><use href="#i-shuffle"/></svg>随机查看</button></div>
+  <form id="search"><svg><use href="#i-search"/></svg><input id="query" type="search" placeholder="搜索文件名、ID 或 #编号" autocomplete="off" aria-label="搜索零件"><button type="submit">搜索</button></form>
+  <nav id="filters" aria-label="零件分类">
+   <button data-group="selection">精选</button><button data-group="all">全部</button>
+   <button data-group="wire441" title="上次验证中仅有线框的 441 件原始 XT">原线框 441 件</button>
+   <button data-group="cached" title="本机保存的原始 XT 预览">已缓存</button>
+   <span id="range"></span>
+  </nav>
+  <div id="tiles" aria-label="零件缩略图"></div>
+  <div id="empty" hidden role="status"></div>
+  <div class="paging">
+   <button id="prevPage" class="icon" aria-label="上一页"><svg><use href="#i-left"/></svg></button>
+   <label><input id="page" type="number" aria-label="跳转页码" min="1" value="1"> <span id="pages"></span></label>
+   <button id="nextPage" class="icon" aria-label="下一页"><svg><use href="#i-right"/></svg></button>
+   <button class="text-btn" id="seeAll" hidden>浏览全部零件 <svg><use href="#i-right"/></svg></button>
+  </div>
+ </aside>
+ <section class="inspector">
+  <div class="focus">
+   <div class="identity"><h2 id="number">选择零件</h2><span id="kind" hidden></span></div>
+   <div class="stepper"><button class="icon" id="prevPart" title="上一个零件 (←)" aria-label="上一个零件"><svg><use href="#i-left"/></svg></button>
+    <button class="icon" id="nextPart" title="下一个零件 (→)" aria-label="下一个零件"><svg><use href="#i-right"/></svg></button></div>
+   <a id="download" class="primary" download><svg><use href="#i-dl"/></svg>下载 XT</a>
+  </div>
+  <div class="stage" id="stage">
+   <canvas id="viewer" aria-label="三维零件预览，可拖动旋转，滚轮缩放"></canvas>
+   <div class="panel-tools">
+    <div class="segment" id="views">
+     <button data-view="iso"><svg><use href="#i-cube"/></svg>等轴测</button><button data-view="front">前视</button>
+     <button data-view="top">顶视</button><button data-view="right">右视</button>
+    </div>
+    <select id="renderMode" aria-label="显示模式"><option value="edges">着色与轮廓</option><option value="solid">纯着色</option><option value="wire">线框</option></select>
+   </div>
+   <div class="zoom">
+    <button class="icon" id="fit" title="适合窗口 (F)" aria-label="适合窗口"><svg><use href="#i-fit"/></svg></button>
+    <button class="icon" id="plus" title="放大" aria-label="放大"><svg><use href="#i-plus"/></svg></button>
+    <button class="icon" id="minus" title="缩小" aria-label="缩小"><svg><use href="#i-minus"/></svg></button>
+   </div>
+   <canvas id="axes" width="184" height="184" aria-hidden="true"></canvas>
+   <div class="instructions">拖动旋转　·　滚轮缩放　·　右键平移</div>
+   <div id="message" role="status" hidden><span id="msgText"></span><button id="retry" class="text-btn" hidden>重新加载</button></div>
+  </div>
+  <div class="metadata">
+    <div class="stats">
+      <div><span>外包尺寸估计 · mm</span><strong id="dimensions">—</strong></div>
+      <div><span id="nLabel">三角面片</span><strong id="faces">—</strong></div>
+      <div><span>XT 文件大小</span><strong id="bytes">—</strong></div>
+      <div><span>原生解析</span><strong id="coverage">—</strong></div>
+    </div>
+    <div class="filename"><span id="filename"></span><button id="copy" title="复制完整文件名" aria-label="复制完整文件名"><svg><use href="#i-copy"/></svg></button></div>
+    <div class="note" id="note" hidden></div>
+    <details id="details" hidden><summary>查看解析信息</summary><div id="detail"></div></details>
+  </div>
+ </section>
+</main>
+<div id="toast" role="status" hidden></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
