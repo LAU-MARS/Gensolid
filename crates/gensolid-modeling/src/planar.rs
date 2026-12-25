@@ -2,7 +2,7 @@
 //! Boolean results are convex-cell decompositions with disjoint interiors.
 //! Clipping acts on original B-rep planes and edges; there is no tessellation.
 mod fuse;
-pub use fuse::body_boolean;
+pub use fuse::{body_boolean, body_boolean_nonmanifold, body_split_solid_by_sheet};
 
 use crate::{body_check_complete, boundary, edit::planar_polygon};
 use gensolid_core::{Error, Precision, Result};
@@ -533,6 +533,144 @@ pub fn body_shell_planar(
             sense: gensolid_topo::Sense::Positive,
             edges,
         });
+    }
+    model.transaction(|m| {
+        let b = boundary::assemble(m, &faces, true)?;
+        body_check_complete(m, b)?;
+        Ok(b)
+    })
+}
+
+/// Shell a simple convex planar solid by removing one or more faces and offsetting all
+/// remaining faces inward by `thickness`. Supports opposite open faces (tubes) as well as
+/// adjacent open faces (open troughs/trays).
+pub(crate) fn shell_multi_planar(
+    model: &mut Model,
+    body: BodyId,
+    open_faces: &[gensolid_topo::FaceId],
+    thickness: f64,
+) -> Result<BodyId> {
+    if open_faces.is_empty() {
+        return Err(Error::invalid_argument(
+            "shelling requires at least one open face",
+        ));
+    }
+    let p = *model.precision();
+    if !thickness.is_finite()
+        || (Interval::point(thickness) - Interval::point(p.linear())).sign() != Some(Sign::Positive)
+    {
+        return Err(Error::degenerate("wall thickness must exceed precision"));
+    }
+    let ids = model.body_faces(body)?;
+    let mut is_open = vec![false; ids.len()];
+    for &rf in open_faces {
+        let idx = ids
+            .iter()
+            .position(|&f| f == rf)
+            .ok_or_else(|| Error::invalid_argument("removed face must belong to body"))?;
+        is_open[idx] = true;
+    }
+    if is_open.iter().all(|&x| x) {
+        return Err(Error::degenerate(
+            "shelling cannot remove every face of a solid",
+        ));
+    }
+    let open_count = is_open.iter().filter(|&&x| x).count();
+    if open_count == 1 {
+        let single_idx = is_open.iter().position(|&x| x).unwrap_or(0);
+        return body_shell_planar(model, body, ids[single_idx], thickness);
+    }
+
+    let outer = read(model, body)?;
+    let (_, outer_vert_ids) = indexed(&outer, &p)?;
+    let distances: Vec<f64> = is_open
+        .iter()
+        .map(|&open| if open { 0.0 } else { -thickness })
+        .collect();
+    let inner = offset_distances(&outer, &distances, &p)?;
+    let mut scratch = Model::new(p);
+    let inner_id = build(&mut scratch, &inner)?;
+    for &q in inner.faces.iter().flat_map(|f| f.points.iter()) {
+        for (i, f) in outer.faces.iter().enumerate() {
+            let sign = side(f.plane, q, &p)?;
+            if sign == Sign::Positive || (!is_open[i] && sign != Sign::Negative) {
+                return Err(Error::degenerate("offset shell is not contained"));
+            }
+        }
+    }
+    let inner_ids = scratch.body_faces(inner_id)?;
+    let mut faces = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        if !is_open[i] {
+            faces.push(boundary::extract(model, id)?);
+        }
+    }
+    for (i, &id) in inner_ids.iter().enumerate() {
+        if !is_open[i] {
+            faces.push(boundary::reverse(&boundary::extract(&scratch, id)?)?);
+        }
+    }
+
+    for idx in 0..outer.faces.len() {
+        if !is_open[idx] {
+            continue;
+        }
+        let a = &outer.faces[idx].points;
+        let b = &inner.faces[idx].points;
+        if a.len() != b.len() {
+            return Err(Error::internal("offset changed face incidence"));
+        }
+        let plane = outer.faces[idx].plane;
+        let v_ids = &outer_vert_ids[idx];
+        for i in 0..a.len() {
+            let j = (i + 1) % a.len();
+            let va = v_ids[i];
+            let vb = v_ids[j];
+            let shared_with_open = outer_vert_ids.iter().enumerate().any(|(other_f, ov)| {
+                other_f != idx
+                    && is_open[other_f]
+                    && (0..ov.len()).any(|k| ov[k] == vb && ov[(k + 1) % ov.len()] == va)
+            });
+            if shared_with_open {
+                continue;
+            }
+            let raw_pts = [a[i], a[j], b[j], b[i]];
+            let mut ring: Vec<Point3> = Vec::with_capacity(4);
+            for &pt in &raw_pts {
+                let dup = match ring.last() {
+                    Some(&prev) => boundary::near(prev, pt, &p)?,
+                    None => false,
+                };
+                if !dup {
+                    ring.push(pt);
+                }
+            }
+            if ring.len() >= 2 && boundary::near(ring[0], ring[ring.len() - 1], &p)? {
+                ring.pop();
+            }
+            if ring.len() < 3 {
+                continue;
+            }
+            let mut edges = Vec::new();
+            for k in 0..ring.len() {
+                let q = ring[k];
+                let r = ring[(k + 1) % ring.len()];
+                let u = plane.frame().to_local(q);
+                let v = plane.frame().to_local(r);
+                edges.push(boundary::BoundaryEdge {
+                    curve: boundary::line(q, r)?,
+                    uv: Some(boundary::line(
+                        Point3::new(u.x, u.y, 0.0),
+                        Point3::new(v.x, v.y, 0.0),
+                    )?),
+                });
+            }
+            faces.push(boundary::BoundaryFace {
+                surface: gensolid_geom::Surface::Plane(plane),
+                sense: gensolid_topo::Sense::Positive,
+                edges,
+            });
+        }
     }
     model.transaction(|m| {
         let b = boundary::assemble(m, &faces, true)?;

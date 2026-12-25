@@ -1,13 +1,19 @@
 //! Checked B-rep modelling and mass properties. This crate never depends on meshes.
 
+mod blend;
+mod boolean_curved;
 mod boundary;
 mod cut;
 mod edit;
 mod mass;
+mod offset_shell;
 mod patch;
 mod planar;
+mod primitives;
 mod ruled_graph;
 mod spline_bounds;
+pub use blend::{body_chamfer_edges, body_fillet_edges};
+pub use boolean_curved::body_boolean_general;
 pub use cut::{
     FaceSplit, SheetCutOptions, body_split_face_by_sheet, body_split_face_by_sheet_multispan,
     body_split_face_by_sheet_with_options,
@@ -16,10 +22,19 @@ pub use edit::{
     body_create_solid_surface_prism, body_extract_sheets, body_sew_sheets,
     body_split_face_isoparametric,
 };
+pub use offset_shell::{
+    body_extract_face_sheet, body_hollow_solid, body_offset_sheet_general, body_offset_solid,
+    body_shell_solid,
+};
 pub use patch::{body_create_sheet_backend, body_create_sheet_surface, body_offset_sheet_backend};
 pub use planar::{
-    BooleanOperation, body_boolean, body_boolean_cells, body_hollow_planar, body_offset_planar,
-    body_shell_planar,
+    BooleanOperation, body_boolean, body_boolean_cells, body_boolean_nonmanifold,
+    body_hollow_planar, body_offset_planar, body_shell_planar, body_split_solid_by_sheet,
+};
+pub use primitives::{
+    body_create_solid_cone, body_create_solid_cylinder, body_create_solid_revolution_general,
+    body_create_solid_smooth_loft, body_create_solid_sphere, body_create_solid_sweep_rmf,
+    body_create_solid_torus, body_split_face_general,
 };
 
 pub use gensolid_topo::EdgeSplit;
@@ -143,6 +158,30 @@ pub fn edge_split_line(model: &mut Model, edge: EdgeId, fraction: f64) -> Result
         body_check_complete(model, body)?;
     }
     let split = gensolid_topo::split_line_edge(model, edge, fraction)?;
+    for body in bodies {
+        body_check_complete(model, body)?;
+    }
+    Ok(split)
+}
+
+/// Split a bounded straight or curved edge (`Line`, `Circle` arc, `Ellipse` arc, or
+/// clamped `BCurve`) while preserving all co-edge, wire-shell, and UV `FinGeometry` uses.
+/// Every body containing the shared edge must pass `body_check_complete` before and after.
+pub fn edge_split_trimmed(model: &mut Model, edge: EdgeId, fraction: f64) -> Result<EdgeSplit> {
+    model.edge(edge)?;
+    let mut bodies = Vec::new();
+    for body in model.bodies() {
+        if model.body_edges(body)?.contains(&edge) {
+            bodies.push(body);
+        }
+    }
+    if bodies.is_empty() {
+        return Err(Error::invalid_argument("edge is not owned by any body"));
+    }
+    for &body in &bodies {
+        body_check_complete(model, body)?;
+    }
+    let split = gensolid_topo::split_trimmed_edge(model, edge, fraction)?;
     for body in bodies {
         body_check_complete(model, body)?;
     }

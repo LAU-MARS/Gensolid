@@ -17,8 +17,10 @@ pub use gensolid_modeling::SheetCutOptions;
 
 pub use gensolid_check::FaultKind;
 use gensolid_check::{CheckOptions, check_body};
-pub use gensolid_core::{Error, ErrorCode, Precision, Result};
+pub use gensolid_core::{Error, ErrorCode, Precision, Result, Tolerance};
+pub use gensolid_geom::{BCurve, BSurface, Plane};
 use gensolid_math::{Frame, Point2, Point3, Vec2, Vec3};
+pub use gensolid_mesh::Tessellation;
 pub use gensolid_modeling::MassProperties;
 use gensolid_topo::{BodyId, EdgeId, EntityRef, Model, body_bounding_box, body_volume};
 

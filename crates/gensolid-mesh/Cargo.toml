@@ -16,6 +16,8 @@ gensolid-topo.workspace = true
 gensolid-check.workspace = true
 
 [dev-dependencies]
+gensolid-modeling.workspace = true
+gensolid-step.workspace = true
 proptest.workspace = true
 
 [lints]

@@ -3,9 +3,11 @@
 
 mod patch;
 mod planar;
+mod trimmed;
 
 pub use patch::surface_tessellate_patch;
 pub use planar::body_tessellate_planar;
+pub use trimmed::body_tessellate;
 
 use gensolid_math::Point3;
 

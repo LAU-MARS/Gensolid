@@ -19,6 +19,7 @@ gensolid-math.workspace = true
 gensolid-topo.workspace = true
 gensolid-check.workspace = true
 gensolid-modeling.workspace = true
+gensolid-mesh.workspace = true
 
 [dev-dependencies]
 gensolid-geom = { workspace = true, features = ["solidcore"] }

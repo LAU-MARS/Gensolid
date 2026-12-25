@@ -13,6 +13,7 @@
 //! [`GeomStore`] and is evaluated through it.
 
 pub mod backend;
+pub mod certified_ssi;
 pub mod curve;
 pub mod cylindrical_offset;
 pub mod intersect;
@@ -32,6 +33,11 @@ pub mod store;
 pub mod surface;
 pub mod translation_sweep;
 
+pub use certified_ssi::{
+    CertifiedCsRoot, CertifiedSsiBranch, CertifiedSsiResult, analytic_patch_to_bsurface,
+    certify_nurbs_ssi, circle_to_bcurve, ellipse_to_bcurve, intersect_curve_surface_certified,
+    intersect_surfaces_certified,
+};
 pub use curve::{Circle, Curve, CurveDerivs, Ellipse, Line};
 pub use intersect::{
     IntersectionCase, IntersectionScore, IntersectionSet, analytic_intersection_score,

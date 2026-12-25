@@ -191,6 +191,7 @@ dependencies = [
  "gensolid-core",
  "gensolid-geom",
  "gensolid-math",
+ "gensolid-mesh",
  "gensolid-modeling",
  "gensolid-topo",
  "proptest",
@@ -268,6 +269,8 @@ dependencies = [
  "gensolid-core",
  "gensolid-geom",
  "gensolid-math",
+ "gensolid-modeling",
+ "gensolid-step",
  "gensolid-topo",
  "proptest",
 ]
