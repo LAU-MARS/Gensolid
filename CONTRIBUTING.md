@@ -1,8 +1,18 @@
-# 参与贡献
+# Contributing to Gensolid
 
-欢迎人类和 AI 代理贡献代码。所有贡献都遵守 [`AGENTS.md`](AGENTS.md) 中的规则。
+**English** | [简体中文](CONTRIBUTING.zh-CN.md)
 
-- **来源声明**：每个 PR 都要填写模板中的代码来源声明，并注明生成方式（人工，或模型与代理名称）。
-- **签署**：提交需带 `Signed-off-by`（`git commit -s`），表示你有权以 Apache-2.0 提交这些代码（[DCO](https://developercertificate.org/)）。
-- **验证器变更**：`verifier/`、`gensolid-check` 和容差模块属于验证层，需要 CODEOWNERS 审核。新增测试用例，尤其是让现有内核失败的用例，是最有价值的贡献之一。
-- **设计变更**：影响数据模型、API 或流程的决定，先在 `docs/adr/` 新增一篇 ADR 再动手。
+We welcome contributions from people and AI agents. All contributions follow the rules in [`AGENTS.md`](AGENTS.md).
+
+## Documentation languages
+
+Write new documentation in English by default. For each new README, publish the English version as `README.md` and a Simplified Chinese version as `README.zh-CN.md` in the same directory. Update both versions together so the commands, examples and limitations stay in sync.
+
+Place a language switcher directly below the title and link to the reader's language when a translation exists. See the [English](crates/gensolid-viewer/README.md) and [Chinese](crates/gensolid-viewer/README.zh-CN.md) Viewer guides. For translations of other documents, use the same suffix, as in `guide.md` and `guide.zh-CN.md`.
+
+## Contribution requirements
+
+- **Provenance.** Complete the code provenance declaration in the pull request template. State whether a person or an AI generated the code. For AI contributions, name the model and agent.
+- **Sign-off.** Use `git commit -s` to add a `Signed-off-by` line. By signing off, you certify that you have the right to contribute the code under Apache-2.0, as described in the [Developer Certificate of Origin](https://developercertificate.org/).
+- **Verifier changes.** Changes to `verifier/`, `gensolid-check` and the tolerance module require CODEOWNERS review. New test cases are especially valuable when they expose failures in the current kernel.
+- **Design changes.** Before changing the data model, API or development process, add an architecture decision record (ADR) to [`docs/adr/`](docs/adr/).

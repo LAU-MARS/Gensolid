@@ -12,6 +12,8 @@
 
 ## 交互式几何 Viewer
 
+使用[原生桌面查看器](crates/gensolid-viewer/README.zh-CN.md)打开 STEP 装配体，查看装配层级，选择或隔离单个实例，并观察帧率和显存占用。没有自己的 STEP 文件时，可以按指南运行内置的法兰轴承示例。
+
 运行 `python tools/automate/serve.py --open` 浏览 AutoMate 公开目录中的 451,967 个零件。Gensolid 直接从原始 `.x_t` 生成并缓存预览，无需 STEP。“原线框 441 件”收录了已能生成网格的回归样本。界面区分已校验体的细分结果和按 XT 面生成的显示网格。详见 [AutoMate 零件库](tools/automate/README.md)。
 
 运行 `python tools/viewer.py`，打开 `http://127.0.0.1:8765`。可旋转/缩放、修改参数、查看检查结果并导出 JSON。五个场景直接调用 Rust 内核，无需 npm 或外部服务。
@@ -43,6 +45,7 @@
 | `gensolid-check` | 有效性检查（拓扑一致性、环闭合、流形边、点线面在容差内） |
 | `gensolid-xt` | 按 schema 读取文本/中性二进制并给出报告；已支持三个真实 ABC XT 件的精确嵌入 schema；明确报告不支持的 schema 与几何 |
 | `gensolid-step` | Part21 流形实体导入，解析/NURBS 几何、经认证的凸平面空腔与逐体检查；平面 AP203 写出 |
+| [`gensolid-viewer`](crates/gensolid-viewer/README.zh-CN.md) | 原生 STEP 装配体查看器和 Web 查看器的 JSON 场景生成程序 |
 | `gensolid-cli` | JSON 文件诊断、公开开发基准、OCCT 一致率与覆盖率、ABC 配套格式读取核对、仅接收汇总分数的私有接口 |
 | `gensolid-api` | PK 风格会话与 tag API |
 | `gensolid-ffi` | C ABI 与头文件 `crates/gensolid-ffi/include/gensolid.h` |

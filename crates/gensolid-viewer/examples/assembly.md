@@ -1,5 +1,9 @@
 # Open flanged bearing
 
+**English** | [简体中文](assembly.zh-CN.md)
+
+Start [Gensolid Viewer](../README.md) without a file argument to open this assembly.
+
 [The STEP example](assembly.step) is an original viewer fixture in millimetres.
 The mounting flange spans 124 mm in X and Y. The assembly extends from
 Z = −2 mm at the bolt ends to Z = 30 mm at the top of the inner race.

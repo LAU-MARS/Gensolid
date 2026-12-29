@@ -1,48 +1,72 @@
 # Gensolid Viewer
 
-同一个 Cargo 包提供两个入口。默认的 `gensolid-viewer` 继续为 [Web 查看器](../../viewer/) 提供 JSON 场景。`native` 功能增加独立的桌面程序，使用 winit 创建原生窗口，wgpu 绘制模型，egui 提供装配树和工具栏。窗口左下角显示实际图形后端和设备。
+**English** | [简体中文](README.zh-CN.md)
 
-## 在 Windows 上运行
+Open a STEP assembly in a native window to inspect its structure, select individual parts and isolate repeated components. The desktop viewer uses winit for the window, wgpu for rendering and egui for the assembly tree and controls.
 
-在仓库根目录执行下面的命令。无参数时打开内置的[法兰轴承装配](examples/assembly.md)，含 7 个原型和 39 个实例。
+The same Cargo package also builds `gensolid-viewer`, the default JSON scene generator for the [web viewer](../../viewer/). The desktop executable requires the `native` feature.
 
-```powershell
-cargo run --locked --release -p gensolid-viewer --features native --bin gensolid-viewer-native
-```
+## Run on Windows
 
-构建后可直接运行程序并指定文件。
+From the repository root, run the following command in PowerShell. With no file argument, the viewer opens the [flanged bearing example](examples/assembly.md) with 7 prototypes and 39 instances.
 
 ```powershell
-.\target\release\gensolid-viewer-native.exe .\crates\gensolid-viewer\examples\assembly.step
+cargo run --locked --release -p gensolid-viewer `
+    --features native --bin gensolid-viewer-native
 ```
 
-| 操作 | 方式 |
+To open your own file, drag a `.step` or `.stp` file into the window, click **Open STEP** or press **Ctrl+O**. You can also pass a file path to the built executable.
+
+```powershell
+.\target\release\gensolid-viewer-native.exe `
+    .\crates\gensolid-viewer\examples\assembly.step
+```
+
+## Viewport controls
+
+| Action | Control |
 |---|---|
-| 打开 STEP | 拖入 `.step` / `.stp`，点击「打开 STEP」或按 Ctrl+O |
-| 旋转、平移、缩放 | 左键拖动、右键或中键拖动、滚轮 |
-| 适合窗口 | 双击视口或按 F |
-| 选择或取消 | 单击视口中的零件或装配树条目，按 Esc 取消 |
-| 隐藏、隔离、恢复 | 选择后按 H 隐藏，或使用树下方的「隔离」和树上方的「全部显示」 |
-| 切换视图 | 工具栏选择等轴测、正视、俯视或右视，切换着色带边、着色或线框 |
+| Orbit | Drag with the left mouse button. |
+| Pan | Drag with the right or middle mouse button. |
+| Zoom | Scroll the mouse wheel over the point of interest. |
+| Fit the assembly | Double-click the viewport or press **F**. |
+| Select an instance | Click a part in the viewport or its entry in the assembly tree. Press **Esc** to clear the selection. |
+| Hide or isolate | Select an instance and press **H** to hide it, or click **Isolate** below the tree to show only that instance. |
+| Restore visibility | Click **Show all** above the tree. |
+| Change the view | Choose **Iso**, **Front**, **Top** or **Right**. Switch between **Edges**, **Solid** and **Wire** on the toolbar. |
 
-## 视口右上角的性能读数
+## Performance readings
 
-- **FPS** 按 wgpu 提交显示的帧间隔计算，每半秒左右更新一次。前台窗口按垂直同步节奏持续重绘，读数会受屏幕刷新率限制。窗口失去焦点后暂停连续绘制，重新获得焦点时重新计时。
-- **整卡显存** 显示当前渲染 GPU 上所有程序合计已用的显存与总量，按 MiB 取整。后台线程每秒通过 NVIDIA 驱动的 NVML 读取一次。支持 Windows 和 Linux 上可唯一匹配的 NVIDIA 显卡。驱动接口缺失、硬件不支持或多张同型号卡无法区分时显示「不可用」。
+The lower-left corner identifies the graphics backend and GPU. The upper-right corner of the viewport shows two readings.
 
-## 当前能力和边界
+- **FPS** measures the rate at which wgpu presents frames. The viewer updates the reading about twice a second. Vertical sync limits the rate to the display refresh rate. Continuous drawing pauses when the window loses focus. The counter restarts when focus returns.
+- **VRAM** shows memory used across the entire rendering GPU and its total capacity in MiB. A background thread samples NVIDIA's NVML once a second on Windows and Linux. The viewer shows **Unavailable** if the driver interface is missing, the GPU is unsupported or multiple identical cards prevent a unique match.
 
-- [STEP 导入](src/import/step.rs) 使用工作区的 [StepReader](../gensolid-step/src/document.rs) 读取 UTF-8 或 ASCII 文本，支持其能转换且能生成显示网格的实体和片体。长度统一为毫米，缺失单位时按毫米解释。暂只显示直接附在几何项上的整体颜色。
-- 后台线程一次导入整个装配，保留源文档、装配路径与累计刚体变换。每个原型只生成一份局部网格，[渲染器](src/render/mod.rs) 按原型批量绘制可见实例。导入错误显示在窗口中，原文档保留。
-- 当前需要完整的 CPU 和 GPU 驻留空间，换文件时新旧场景会短暂共存。点击选择用 CPU 检查包围盒和显示三角形。显示网格只供预览与交互。
-- [架构与后续计划](../../docs/native-viewer-architecture.md) 包括大装配剔除、LOD 和分帧上传。现有 10 万实例测试使用同一个 STEP 方块生成阵列，仅验证绘制与显隐，不能据此估算工业装配的加载时间、内存或帧率。
+## STEP support and limits
 
-## 验证
+- The [STEP importer](src/import/step.rs) reads ASCII or UTF-8 files through [StepReader](../gensolid-step/src/document.rs). It supports solids and sheets that the reader can transfer and the mesher can tessellate. Lengths are converted to millimetres. Files without a length unit are interpreted in millimetres. Only colours assigned directly to a geometry item apply to the whole prototype.
+- A background thread loads the entire assembly and retains the source document, assembly paths and cumulative rigid transforms. Each prototype has one local mesh. The [renderer](src/render/mod.rs) draws its visible instances in batches. If loading fails, the viewer displays the error and keeps the previous document open.
+- The complete scene must fit in system memory and GPU memory. Both scenes can be resident briefly when opening a new file. The CPU tests bounding boxes and display triangles for selection. Display meshes are used only for preview and interaction.
+- The 100,000-instance test draws an array of copies of one STEP block and checks visibility. It does not measure load time, memory use or frame rates for industrial assemblies. The [architecture and roadmap](../../docs/native-viewer-architecture.md) describe planned culling, levels of detail and uploads spread across frames.
 
-第一条覆盖场景、STEP 转换与装配实例。第二条需要可用的 GPU 适配器，会读取实际像素并校验实例位置、选中和显隐。第三条检查默认 JSON 入口与场景库。
+## Tests
+
+Run the scene, STEP import and assembly tests from the repository root.
 
 ```powershell
-cargo test --locked --release -p gensolid-viewer --features native --lib --bins --test step_instances
-cargo test --locked --release -p gensolid-viewer --features native --test offscreen -- --ignored --nocapture
+cargo test --locked --release -p gensolid-viewer --features native `
+    --lib --bins --test step_instances
+```
+
+With a working GPU adapter, run the offscreen tests. They read back pixels to verify placement, selection and visibility.
+
+```powershell
+cargo test --locked --release -p gensolid-viewer --features native `
+    --test offscreen -- --ignored --nocapture
+```
+
+Check the default JSON entry point and scene library without desktop features.
+
+```powershell
 cargo test --locked -p gensolid-viewer --no-default-features --lib --bins
 ```

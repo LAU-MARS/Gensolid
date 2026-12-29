@@ -35,6 +35,7 @@ A built-in `RustGeometryBackend` handles supported curve/surface construction wi
 | `gensolid-check` | Validity checks (topological consistency, loop closure, manifold edges, points lying on curves/surfaces within tolerance) |
 | `gensolid-xt` | Schema-aware text/neutral-binary import and validity reports; three real ABC text parts supported through their exact embedded schema; unsupported schema/geometry reported explicitly |
 | `gensolid-step` | Part21 manifold-solid import with analytic/NURBS geometry, certified convex planar voids and body checks; planar AP203 writing |
+| [`gensolid-viewer`](crates/gensolid-viewer/README.md) | Native STEP assembly viewer and JSON scene generator for the web viewer |
 | `gensolid-cli` | JSON file diagnostics, public development benchmark, OCCT comparison coverage, paired ABC import evidence and aggregate-only private score interface |
 | `gensolid-api` | PK-style session and tag API |
 | `gensolid-ffi` | C ABI and header `crates/gensolid-ffi/include/gensolid.h` |
@@ -109,6 +110,8 @@ cargo run -p gensolid-cli -- benchmark --output target/m0-m1-m2-report.json
 The ABC sample is one published model, not a representative corpus. The default benchmark also includes original OCCT solids and negative inputs; frozen manifests keep missing or modified files visible. The report keeps unsupported cases in the intersection denominator and separates OCCT agreement from comparison coverage. `benchmark` exits successfully when it writes a report with intact inputs; inspect its scores to assess coverage. The reserved `--private-score <receipt.json>` interface accepts only `suite_id`, `total`, and `passed`, so private cases can stay with an independent scoring service.
 
 ## Interactive geometry viewer
+
+Open a STEP assembly in the [native desktop viewer](crates/gensolid-viewer/README.md) to inspect its hierarchy, select or isolate individual instances, and monitor frame rate and GPU memory use. The guide includes a flanged bearing example you can run without a STEP file of your own.
 
 Run `python tools/viewer.py` and open `http://127.0.0.1:8765`. The local viewer calls the Rust kernel for revolution, multi-section solid lofts, smooth NURBS surface lofts and NURBS intersections. Rotate/zoom, change parameters, inspect checker results and export scene JSON. No frontend packages or external services are required.
 
