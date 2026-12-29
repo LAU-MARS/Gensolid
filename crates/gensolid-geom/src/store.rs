@@ -152,6 +152,7 @@ impl GeomStore {
             Surface::Sphere(s) => s.eval(u, v),
             Surface::Torus(s) => s.eval(u, v),
             Surface::BSurface(s) => s.eval(u, v),
+            Surface::RollingBall(s) => s.eval(u, v),
             Surface::Swept(s) => {
                 let c = self.eval_curve(s.profile, u)?;
                 SurfaceDerivs {
@@ -207,9 +208,38 @@ impl GeomStore {
         match curve {
             Curve::Line(c) => exact(c.closest_param(p)),
             Curve::Circle(c) => exact(c.closest_param(p)),
+            Curve::PatchSection(_) | Curve::PairedTrace(_) => {
+                let range = curve.range();
+                for t in [range.lo, range.hi] {
+                    let candidate = exact(t)?;
+                    if candidate.distance <= precision.solver() {
+                        return Ok(CurveProjection {
+                            kind: ProjectionKind::NumericalCandidate,
+                            ..candidate
+                        });
+                    }
+                }
+                if let Curve::PairedTrace(c) = curve {
+                    return project::closest_on_spline(
+                        |t| c.eval(t),
+                        range,
+                        c.knots(),
+                        p,
+                        precision,
+                    );
+                }
+                project::closest_on_curve(|t| curve.eval(t), range, p, precision)
+            }
             Curve::BCurve(c) => {
                 project::closest_on_spline(|t| c.eval(t), c.range(), c.knots(), p, precision)
             }
+            Curve::SurfaceTrace(c) => project::closest_on_spline(
+                |t| c.eval(t),
+                c.range(),
+                c.parameter_curve().knots(),
+                p,
+                precision,
+            ),
             _ => project::closest_on_curve(|t| curve.eval(t), curve.range(), p, precision),
         }
     }
@@ -270,16 +300,8 @@ impl GeomStore {
             return result(u, v, ProjectionKind::Analytic);
         }
         match surface {
-            Surface::BSurface(s) => {
-                let (ur, vr) = s.ranges();
-                project::closest_on_spline_patch(
-                    |u, v| s.eval(u, v),
-                    (ur, vr),
-                    s.knots(),
-                    p,
-                    precision,
-                )
-            }
+            Surface::RollingBall(s) => s.project(p, precision),
+            Surface::BSurface(s) => project::closest_on_spline_patch(s, p, precision),
             Surface::Swept(s) => {
                 // For fixed u the optimal v is exact, so only the profile projected onto
                 // the plane perpendicular to the sweep remains to be searched.

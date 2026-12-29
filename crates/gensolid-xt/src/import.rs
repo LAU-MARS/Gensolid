@@ -357,7 +357,7 @@ fn poles(vertices: &[Vec<f64>], rational: bool) -> Result<(Vec<Point3>, Option<V
     Ok((points, weights))
 }
 
-fn curve(source: &source::CurveGeometry, precision: &Precision) -> Result<Curve> {
+pub(crate) fn curve(source: &source::CurveGeometry, precision: &Precision) -> Result<Curve> {
     use source::CurveKind as K;
     match &source.kind {
         K::Line {
@@ -391,19 +391,19 @@ fn curve(source: &source::CurveGeometry, precision: &Precision) -> Result<Curve>
             precision,
         )?)),
         K::Nurbs(n) => {
-            if n.periodic {
-                return Err(Error::unimplemented(
-                    "periodic XT spline parameter wrapping is not represented by BCurve",
-                ));
-            }
             let (points, weights) = poles(&n.control_vertices, n.rational)?;
             let degree = usize::from(n.degree);
-            Ok(Curve::BCurve(BCurve::new(
+            let curve = BCurve::new(
                 degree,
                 expand_knots(&n.knots, &n.knot_multiplicities, points.len(), degree)?,
                 points,
                 weights,
-            )?))
+            )?;
+            Ok(Curve::BCurve(if n.periodic {
+                curve.into_periodic(precision)?
+            } else {
+                curve
+            }))
         }
         _ => Err(Error::unimplemented(format!(
             "XT curve node {} ({}) is not representable by the kernel",
@@ -413,7 +413,7 @@ fn curve(source: &source::CurveGeometry, precision: &Precision) -> Result<Curve>
     }
 }
 
-fn surface(source: &source::SurfaceGeometry, precision: &Precision) -> Result<Surface> {
+pub(crate) fn surface(source: &source::SurfaceGeometry, precision: &Precision) -> Result<Surface> {
     use source::SurfaceKind as K;
     match &source.kind {
         K::Plane {
@@ -478,11 +478,6 @@ fn surface(source: &source::SurfaceGeometry, precision: &Precision) -> Result<Su
             precision,
         )?)),
         K::Nurbs(n) => {
-            if n.u_periodic || n.v_periodic {
-                return Err(Error::unimplemented(
-                    "periodic XT surface parameter wrapping is not represented by BSurface",
-                ));
-            }
             let (points, weights) = poles(&n.control_vertices, n.rational)?;
             let (u_degree, v_degree) = (usize::from(n.u_degree), usize::from(n.v_degree));
             let u_count = usize::try_from(n.u_control_vertex_count).map_err(|_| {
@@ -491,16 +486,19 @@ fn surface(source: &source::SurfaceGeometry, precision: &Precision) -> Result<Su
             let v_count = usize::try_from(n.v_control_vertex_count).map_err(|_| {
                 Error::new(ErrorCode::CapacityExceeded, "XT V control count overflow")
             })?;
-            Ok(Surface::BSurface(BSurface::new(
-                u_degree,
-                v_degree,
-                expand_knots(&n.u_knots, &n.u_knot_multiplicities, u_count, u_degree)?,
-                expand_knots(&n.v_knots, &n.v_knot_multiplicities, v_count, v_degree)?,
-                u_count,
-                v_count,
-                points,
-                weights,
-            )?))
+            Ok(Surface::BSurface(
+                BSurface::new(
+                    u_degree,
+                    v_degree,
+                    expand_knots(&n.u_knots, &n.u_knot_multiplicities, u_count, u_degree)?,
+                    expand_knots(&n.v_knots, &n.v_knot_multiplicities, v_count, v_degree)?,
+                    u_count,
+                    v_count,
+                    points,
+                    weights,
+                )?
+                .with_periods(n.u_periodic, n.v_periodic, precision)?,
+            ))
         }
         _ => Err(Error::unimplemented(format!(
             "XT surface node {} ({}) is not representable by the kernel",
@@ -542,28 +540,84 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
             "XT wire/acorn geometry is not covered by the kernel body checker",
         ));
     }
-    // Gensolid has no per-fin carrier/pcurve. Accepting these would silently erase
-    // tolerant topology even if the coarse carrier happened to pass sample checks.
-    if source.half_edges.iter().any(|fin| fin.curve.is_some()) {
-        return Err(Error::unimplemented(
-            "XT per-fin curves require a tolerant fin geometry representation",
-        ));
-    }
+    let fin_data = crate::fins::prepare(source, &precision, &sweeps)?;
     let mut model = Model::new(precision);
     let mut raw = model.raw();
     let mut curves = BTreeMap::new();
     let mut curve_senses = BTreeMap::new();
+    let mut sections = BTreeMap::new();
     for geometry in &source.curves {
-        let id = raw.geom_mut().add_curve(curve(geometry, &precision)?)?;
+        if fin_data.is_auxiliary(geometry.id)
+            || matches!(geometry.kind, source::CurveKind::Trimmed { .. })
+        {
+            continue;
+        }
+        let carrier = match geometry.kind {
+            source::CurveKind::Intersection { .. } => {
+                sections.insert(geometry.id, &geometry.kind);
+                crate::intersection::with_sweeps(source, geometry.id, &sweeps, &precision)?
+            }
+            _ => curve(geometry, &precision)?,
+        };
+        let id = raw.geom_mut().add_curve(carrier)?;
         curves.insert(geometry.id, id);
         curve_senses.insert(geometry.id, sense(geometry.sense)?);
+    }
+    // XT references are not sorted by dependency. Resolve ordinary trims
+    // only once their basis curves are available in the geometry store.
+    let mut trims = BTreeMap::new();
+    let edge_curves: HashSet<_> = if sections.is_empty() {
+        HashSet::new()
+    } else {
+        source.edges.iter().filter_map(|e| e.curve).collect()
+    };
+    for geometry in &source.curves {
+        if let source::CurveKind::Trimmed { basis_curve, .. } = geometry.kind
+            && !fin_data.is_auxiliary(geometry.id)
+        {
+            let base_id = lookup(&curves, basis_curve, "trim basis")?;
+            let basis_sense = lookup(&curve_senses, basis_curve, "trim basis sense")?;
+            let (trimmed, limits) = crate::trim::carrier(
+                geometry,
+                raw.geom_mut(),
+                base_id,
+                basis_sense,
+                sections
+                    .get(&basis_curve)
+                    .copied()
+                    .filter(|_| edge_curves.contains(&geometry.id)),
+                &precision,
+            )?;
+            trims.insert(geometry.id, limits);
+            curves.insert(geometry.id, raw.geom_mut().add_curve(trimmed)?);
+            curve_senses.insert(geometry.id, combine(basis_sense, sense(geometry.sense)?));
+        }
     }
     let mut surfaces = BTreeMap::new();
     let mut surface_senses = BTreeMap::new();
     for geometry in &source.surfaces {
+        if crate::procedural::construction_bound(source, geometry)? {
+            continue;
+        }
         let carrier = if let Some(&(profile, direction)) = sweeps.get(&geometry.id) {
             let section = lookup(&curves, profile, "sweep section")?;
             Surface::Swept(Swept::new(section, direction, &precision)?)
+        } else if matches!(geometry.kind, source::SurfaceKind::BlendedEdge { .. }) {
+            crate::procedural::blend(
+                geometry,
+                source,
+                &curves,
+                raw.geom_mut(),
+                &input.sweeps,
+                &precision,
+            )?
+        } else if matches!(
+            geometry.kind,
+            source::SurfaceKind::Spun { .. }
+                | source::SurfaceKind::Offset { .. }
+                | source::SurfaceKind::Torus { .. }
+        ) {
+            crate::procedural::surface(geometry, source, &curves, raw.geom_mut(), &precision)?
         } else {
             surface(geometry, &precision)?
         };
@@ -645,8 +699,12 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
             })?,
         );
     }
+    let isolated = crate::poles::isolated(source)?;
     let mut loops = BTreeMap::new();
     for lp in &source.loops {
+        if isolated.contains_key(&lp.id) {
+            continue;
+        }
         loops.insert(
             lp.id,
             raw.insert_loop(Loop {
@@ -659,10 +717,17 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
     let mut edge_senses = BTreeMap::new();
     let source_fins: BTreeMap<_, _> = source.half_edges.iter().map(|fin| (fin.id, fin)).collect();
     for edge in &source.edges {
-        let curve = edge
-            .curve
-            .ok_or_else(|| Error::unimplemented(format!("edge {} has no shared curve", edge.id)))?;
-        let orientation = lookup(&curve_senses, curve, "curve sense")?;
+        let (carrier, orientation) = if let Some((curve, dir)) = fin_data.edge_curve(edge.id) {
+            (raw.geom_mut().add_curve(curve)?, dir)
+        } else {
+            let curve = edge.curve.ok_or_else(|| {
+                Error::unimplemented(format!("edge {} has no shared curve", edge.id))
+            })?;
+            (
+                lookup(&curves, curve, "curve")?,
+                lookup(&curve_senses, curve, "curve sense")?,
+            )
+        };
         // The source mapper orders endpoints by the first fin in the radial ring.
         // Normalize that ordering to the carrier's natural parameter direction.
         let primary_id = edge
@@ -682,7 +747,7 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
                 fins: Vec::new(),
                 start: optional(&vertices, start, "vertex")?,
                 end: optional(&vertices, end, "vertex")?,
-                curve: Some(lookup(&curves, curve, "curve")?),
+                curve: Some(carrier),
                 tolerance: tolerance(edge.tolerance, &precision)?,
             })?,
         );
@@ -691,6 +756,9 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
     let mut fins = BTreeMap::new();
     for fin in &source.half_edges {
         if fin.dummy {
+            continue;
+        }
+        if fin.loop_id.is_some_and(|lp| isolated.contains_key(&lp)) {
             continue;
         }
         let edge = fin.edge.ok_or_else(|| {
@@ -707,6 +775,9 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
                 sense: combine(sense(fin.sense)?, lookup(&edge_senses, edge, "edge sense")?),
             })?,
         );
+        if let Some(geometry) = fin_data.fin_geometry(fin.id) {
+            raw.set_fin_geometry(lookup(&fins, fin.id, "fin")?, geometry)?;
+        }
     }
     for body in &source.bodies {
         raw.body_mut(lookup(&bodies, body.id, "body")?)?.regions =
@@ -727,9 +798,25 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
         item.wire_edges = ids(&edges, &shell.wire_edges, "edge")?;
     }
     for face in &source.faces {
-        raw.face_mut(lookup(&faces, face.id, "face")?)?.loops = ids(&loops, &face.loops, "loop")?;
+        let fid = lookup(&faces, face.id, "face")?;
+        let mut regular = Vec::new();
+        let mut apices = Vec::new();
+        for &id in &face.loops {
+            if let Some(&vertex) = isolated.get(&id) {
+                apices.push(lookup(&vertices, vertex, "apex")?);
+            } else {
+                regular.push(lookup(&loops, id, "loop")?);
+            }
+        }
+        raw.face_mut(fid)?.loops = regular;
+        for vertex in apices {
+            raw.set_face_apex(fid, vertex)?;
+        }
     }
     for lp in &source.loops {
+        if isolated.contains_key(&lp.id) {
+            continue;
+        }
         raw.loop_mut(lookup(&loops, lp.id, "loop")?)?.fins = ids(&fins, &lp.half_edges, "fin")?;
     }
     for edge in &source.edges {
@@ -738,6 +825,17 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
             .iter()
             .filter_map(|id| fins.get(id).copied())
             .collect();
+    }
+    if !trims.is_empty() {
+        for edge in &source.edges {
+            if let Some(limits) = edge.curve.and_then(|id| trims.get(&id)) {
+                limits.check(
+                    &model,
+                    model.edge(lookup(&edges, edge.id, "trimmed edge")?)?,
+                    &precision,
+                )?;
+            }
+        }
     }
     // Check the source's complete owner chains against the traversable target.
     // Inserting an entity into an arena is insufficient if it is then omitted

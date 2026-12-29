@@ -8,8 +8,8 @@
 //! - [`header`]: text header (`**PART1;` … `**END_OF_HEADER`) and the transmit preamble
 //!   (modeller version, schema key). Read and write.
 //! - [`tokens`]: tokenizer for the text node stream.
-//! - [`import`]: schema-aware text and neutral-binary decoding, exact analytic and open
-//!   NURBS carriers, topology mapping, and mandatory kernel validity checking.
+//! - [`import`]: schema-aware text and neutral-binary decoding, analytic and
+//!   periodic spline carriers, topology mapping, and mandatory kernel validity checking.
 //! - [`report`]: distinguishes checked, invalid, malformed, and unsupported files.
 //! - [`preview`]: independent display-only sampling of XT edges, including
 //!   curves not representable in a validated kernel model.
@@ -17,17 +17,27 @@
 //! The public ABC smoke sample exercises the exact Onshape 30.1 embedded schema
 //! `SCH_3001168_30100_13006`. The AutoMate corpus uses the separately scoped
 //! `SCH_3200170_32001_13006` adapter. These are reviewed subsets, and
-//! wire/acorn, tolerant fin, periodic spline and compound geometry may be unsupported.
+//! general wire/acorn topology, variable-radius blends and some compound geometry
+//! remain unsupported. A subset of constant-radius rolling-ball blends retains
+//! both its spine and analytic contact curves.
+//! For independent fin trims the importer retains both UV curves and requires an
+//! exact spatial lift with a bounded discrepancy. Intersection charts select
+//! branches of the support equations. They are never fitted into edge splines.
 //! Passing the public smoke sample does not establish private benchmark coverage.
 
 mod automate;
+mod fins;
 pub mod header;
 pub mod import;
+mod intersection;
+mod poles;
 pub mod preview;
 mod preview_schema;
+mod procedural;
 pub mod report;
 mod schema;
 pub mod tokens;
+mod trim;
 
 pub use header::{TextFile, TextHeader, read_text, write_text_header};
 pub use import::{XtImport, read_bytes, read_bytes_with_schema};

@@ -3,20 +3,22 @@
 //! checked import. --faces triangulates the original trim loops directly.
 //! All coordinates retain the source units.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use gensolid_core::{Error, Precision, Result, Tolerance, effective_tolerance};
 use gensolid_geom::{Curve, Surface};
-use gensolid_math::{Aabb, Point3};
+use gensolid_math::{Aabb, Interval, Point3, Sign, Vec3};
 use gensolid_mesh::body_tessellate_with_edges;
 use gensolid_topo::{BodyId, BodyKind, EdgeId, Model};
 use serde::Serialize;
 
 #[derive(Serialize)]
 struct Preview {
+    #[serde(skip)]
+    worst_interior_dot: f64,
     kind: &'static str,
     positions: Vec<f64>,
     triangles: Vec<usize>,
@@ -68,7 +70,7 @@ fn edge_points(model: &Model, id: EdgeId) -> Result<Vec<Point3>> {
                 // A closed spline can project its coincident ends to the same knot.
                 let tol = effective_tolerance(edge.tolerance, precision)
                     + effective_tolerance(local, precision);
-                if matches!(curve, Curve::BCurve(_))
+                if curve.parameter_knots().is_some()
                     && geom.eval_curve(cid, bound)?.point.distance(point) <= tol
                 {
                     return Ok(bound);
@@ -98,24 +100,33 @@ fn edge_points(model: &Model, id: EdgeId) -> Result<Vec<Point3>> {
 
     let mut points = vec![start];
     match curve {
-        Curve::Circle(_) | Curve::Ellipse(_) => {
+        Curve::Circle(_)
+        | Curve::Ellipse(_)
+        | Curve::CylinderSection(_)
+        | Curve::QuadricSection(_)
+        | Curve::BlendContact(_)
+        | Curve::TorusSection(_) => {
             let segments = (((hi - lo) / TAU * 96.0).ceil() as usize).max(2);
             for i in 1..segments {
                 let t = lo + (hi - lo) * i as f64 / segments as f64;
                 points.push(geom.eval_curve(cid, t)?.point);
             }
         }
-        Curve::BCurve(spline) => {
+        _ if curve.parameter_knots().is_some() => {
             // Sampling each span preserves short features even on nonuniform splines.
-            for span in spline.knots().windows(2) {
-                let a = span[0].max(lo);
-                let b = span[1].min(hi);
-                if b > a {
-                    if a > lo {
-                        points.push(geom.eval_curve(cid, a)?.point);
-                    }
-                    for i in 1..12 {
-                        points.push(geom.eval_curve(cid, a + (b - a) * i as f64 / 12.0)?.point);
+            // A seam-crossing edge also uses the first spans of the next
+            // period. Exclude exterior knots of unclamped periodic splines.
+            for shift in std::iter::once(0.).chain(range.period().filter(|_| hi > range.hi)) {
+                for span in curve.parameter_knots().unwrap_or_default().windows(2) {
+                    let a = (span[0].max(range.lo) + shift).max(lo);
+                    let b = (span[1].min(range.hi) + shift).min(hi);
+                    if b > a {
+                        if a > lo {
+                            points.push(geom.eval_curve(cid, a)?.point);
+                        }
+                        for i in 1..12 {
+                            points.push(geom.eval_curve(cid, a + (b - a) * i as f64 / 12.0)?.point);
+                        }
                     }
                 }
             }
@@ -163,11 +174,47 @@ fn paired(triangles: &[[usize; 3]]) -> bool {
     !seen.is_empty() && seen.iter().all(|&(i, j)| seen.contains(&(j, i)))
 }
 
+/// Rank alternative display meshes by their worst change of normal inside
+/// a face. Sharp edges explicitly present in the XT are excluded. A collapsed
+/// triangle has no display normal, even if all directed edges are paired.
+fn interior_quality(
+    points: &[Point3],
+    triangles: &[[usize; 3]],
+    lines: &[[usize; 2]],
+) -> Result<f64> {
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let boundary: HashSet<_> = lines.iter().map(|&[a, b]| key(a, b)).collect();
+    let mut pending = HashMap::<_, Vec3>::new();
+    let mut worst = 1.0f64;
+    for &[i, j, k] in triangles {
+        let [a, b, c] = [i, j, k].map(|id| points[id]);
+        let area = (b - a).cross(c - a);
+        let length = area.length();
+        // Display triangles can be much smaller than the modelling
+        // resolution. Only reject an undefined rendered normal here.
+        if !length.is_finite() || Interval::point(length).sign() != Some(Sign::Positive) {
+            return Err(Error::degenerate("collapsed XT preview triangle"));
+        }
+        let normal = area / length;
+        for edge in [key(i, j), key(j, k), key(k, i)] {
+            if !boundary.contains(&edge) {
+                if let Some(other) = pending.remove(&edge) {
+                    worst = worst.min(normal.dot(other));
+                } else {
+                    pending.insert(edge, normal);
+                }
+            }
+        }
+    }
+    Ok(worst)
+}
+
 fn checked_preview(input: &[u8]) -> Result<Preview> {
     let mut warnings = Vec::new();
     let imported = gensolid_xt::read_bytes(input, Precision::DEFAULT)?;
     let model = &imported.model;
     let mut scene = Preview {
+        worst_interior_dot: 1.,
         kind: "xt-wire",
         positions: Vec::new(),
         triangles: Vec::new(),
@@ -208,10 +255,12 @@ fn checked_preview(input: &[u8]) -> Result<Preview> {
                         "empty mesh or unpaired solid triangle edges",
                     ));
                 }
-                Ok((mesh, lines))
+                let quality = interior_quality(&mesh.vertices, &mesh.triangles, &lines)?;
+                Ok((mesh, lines, quality))
             });
         match mesh {
-            Ok((mesh, lines)) => {
+            Ok((mesh, lines, quality)) => {
+                scene.worst_interior_dot = scene.worst_interior_dot.min(quality);
                 let base = scene.positions.len() / 3;
                 scene
                     .lines
@@ -265,6 +314,7 @@ fn raw_wire(input: &[u8], diagnostic: Option<String>) -> Result<Preview> {
     let wire = gensolid_xt::read_wire_preview(input)?;
     Ok(Preview {
         kind: "xt-wire",
+        worst_interior_dot: 1.,
         checked: false,
         meshed_bodies: 0,
         missing_edges: wire.missing,
@@ -315,8 +365,14 @@ fn faces(input: &[u8], checked: bool, diagnostic: Option<String>) -> Result<Prev
             mesh.unpaired
         )));
     }
+    let worst_interior_dot = if checked {
+        interior_quality(&mesh.points, &mesh.triangles, mesh.lines.as_chunks::<2>().0)?
+    } else {
+        1.
+    };
     Ok(Preview {
         kind: "xt-display",
+        worst_interior_dot,
         checked,
         positions: mesh.points.into_iter().flat_map(xyz).collect(),
         triangles: mesh.triangles.into_iter().flatten().collect(),
@@ -339,7 +395,21 @@ fn faces(input: &[u8], checked: bool, diagnostic: Option<String>) -> Result<Prev
 /// Keep the import result separate from the independent display tessellator.
 fn display(input: &[u8]) -> Result<Preview> {
     match preview(input) {
-        Ok(scene) if scene.kind == "xt-mesh" => Ok(scene),
+        Ok(scene) if scene.kind == "xt-mesh" => {
+            // Opposed normals inside one face warrant trying its original
+            // trim tessellation. A failed retry must not lose a complete mesh.
+            if Interval::point(scene.worst_interior_dot).sign() == Some(Sign::Negative)
+                && let Ok(other) = faces(input, scene.checked, scene.diagnostic.clone())
+                && other.bodies == scene.bodies
+                && other
+                    .worst_interior_dot
+                    .total_cmp(&scene.worst_interior_dot)
+                    .is_gt()
+            {
+                return Ok(other);
+            }
+            Ok(scene)
+        }
         Ok(mut scene) => match faces(input, scene.checked, scene.diagnostic.clone()) {
             Ok(mesh) => Ok(mesh),
             Err(error) => {
@@ -392,6 +462,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_quality_detects_collapsed_triangles_and_respects_trim_edges() -> Result<()> {
+        let p = Precision::DEFAULT;
+        let points = [
+            Point3::ORIGIN,
+            Point3::new(1., 0., 0.),
+            Point3::new(0., 1., 0.),
+            Point3::new(1., 1., 0.),
+        ];
+        let overlap = [[0, 1, 2], [1, 0, 3]];
+        assert!(interior_quality(&points, &overlap, &[])?.is_sign_negative());
+        assert!(interior_quality(&points, &overlap, &[[1, 0]])?.is_sign_positive());
+        assert!(interior_quality(&points, &[[0, 0, 2]], &[]).is_err());
+        let tiny = points.map(|q| Point3::ORIGIN + q.to_vec() * (p.solver() / 2.));
+        assert!(interior_quality(&tiny, &[[0, 1, 2]], &[])?.is_sign_positive());
+        Ok(())
+    }
 
     #[test]
     fn triangle_pairing_rejects_holes_and_overlapping_faces() {

@@ -21,7 +21,7 @@ HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CONVERT = threading.BoundedSemaphore(4)
 LOCKS = [threading.Lock() for _ in range(257)]
 # Never read cached scenes or format selectors from earlier, mixed-source galleries.
-CACHE_VERSION = "native-xt-v9"
+CACHE_VERSION = "native-xt-v12"
 KINDS = ("xt-mesh", "xt-display", "xt-partial", "xt-wire")
 
 

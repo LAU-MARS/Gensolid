@@ -355,6 +355,8 @@ pub enum Surface {
     Swept(Swept),
     /// Revolution of a curve.
     Spun(Spun),
+    /// Constant-radius rolling-ball blend along an elliptic spine.
+    RollingBall(Box<crate::RollingBall>),
 }
 
 impl Surface {
@@ -404,7 +406,7 @@ impl Surface {
                         .rem_euclid(TAU),
                 ))
             }
-            Self::BSurface(_) | Self::Swept(_) | Self::Spun(_) => None,
+            Self::BSurface(_) | Self::Swept(_) | Self::Spun(_) | Self::RollingBall(_) => None,
         }
     }
 
@@ -416,7 +418,7 @@ impl Surface {
             Self::Cone(s) => Some(s.distance(p)),
             Self::Sphere(s) => Some(s.distance(p)),
             Self::Torus(s) => Some(s.distance(p)),
-            Self::BSurface(_) | Self::Swept(_) | Self::Spun(_) => None,
+            Self::BSurface(_) | Self::Swept(_) | Self::Spun(_) | Self::RollingBall(_) => None,
         }
     }
 
@@ -438,6 +440,7 @@ impl Surface {
                 },
             )),
             Self::BSurface(s) => Some(s.ranges()),
+            Self::RollingBall(s) => Some(s.ranges()),
             Self::Swept(_) | Self::Spun(_) => None,
         }
     }

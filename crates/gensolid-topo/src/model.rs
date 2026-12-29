@@ -22,6 +22,8 @@ pub struct Model {
     edges: Arena<Edge>,
     vertices: Arena<Vertex>,
     fin_geometry: BTreeMap<FinId, FinGeometry>,
+    // A collapsed surface boundary is a vertex, with no artificial zero-length edge.
+    face_apices: BTreeMap<FaceId, VertexId>,
 }
 
 /// Parameter-space representation of a co-edge, in the edge's positive direction.
@@ -116,6 +118,7 @@ impl Model {
             edges: Arena::new(),
             vertices: Arena::new(),
             fin_geometry: BTreeMap::new(),
+            face_apices: BTreeMap::new(),
         }
     }
 
@@ -169,7 +172,59 @@ impl Model {
 
     /// Looks up a face.
     pub fn face(&self, id: FaceId) -> Result<&Face> {
-        lookup(&self.faces, id, "face")
+        let face = lookup(&self.faces, id, "face")?;
+        if let Some(&vertex) = self.face_apices.get(&id) {
+            self.validate_apex(face, vertex)?;
+        }
+        Ok(face)
+    }
+
+    fn validate_apex(&self, face: &Face, id: VertexId) -> Result<()> {
+        let sid = face
+            .surface
+            .ok_or_else(|| Error::invalid_argument("apex on face without surface"))?;
+        let vertex = self.vertex(id)?;
+        let tolerance = gensolid_core::effective_tolerance(vertex.tolerance, &self.precision);
+        let covers = |point: gensolid_math::Point3| {
+            point.is_finite() && vertex.point.distance(point) <= tolerance
+        };
+        if !face.loops.is_empty() && vertex.point.is_finite() {
+            match self.geom.surface(sid)? {
+                gensolid_geom::Surface::Cone(cone) => {
+                    let (radius, angle) = cone.shape();
+                    if covers(cone.frame().origin() - cone.frame().z() * (radius / angle.tan())) {
+                        return Ok(());
+                    }
+                }
+                gensolid_geom::Surface::Spun(spin) => {
+                    // A collapsed boundary must be an end of the profile on
+                    // the axis. Interior axis crossings do not qualify.
+                    let range = self.geom.curve_range(spin.profile)?;
+                    if range.is_bounded() && !range.periodic {
+                        for t in [range.lo, range.hi] {
+                            let point = self.geom.eval_curve(spin.profile, t)?.point;
+                            if covers(point)
+                                && (point - spin.axis_origin)
+                                    .cross(spin.axis_direction)
+                                    .length()
+                                    <= self.precision.linear()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(Error::invalid_argument("invalid collapsed face boundary"))
+    }
+
+    /// Isolated vertex at the collapsed tip of a bounded cone or spun face, if supplied.
+    /// Ordinary non-collapsed boundaries are still returned by `Face::loops`.
+    pub fn face_apex(&self, face: FaceId) -> Result<Option<VertexId>> {
+        self.face(face)?;
+        Ok(self.face_apices.get(&face).copied())
     }
 
     /// Looks up a loop.
@@ -244,13 +299,20 @@ impl Model {
         Ok(out)
     }
 
-    /// Vertices of a body (edge vertices and acorn vertices), each once.
+    /// Vertices of a body (edge vertices, face apices and acorns), each once.
     pub fn body_vertices(&self, body: BodyId) -> Result<Vec<VertexId>> {
         let (mut seen, mut out) = (HashSet::new(), Vec::new());
         for edge in self.body_edges(body)? {
             let e = self.edge(edge)?;
             for vertex in [e.start, e.end].into_iter().flatten() {
                 push_unique(&mut seen, &mut out, vertex);
+            }
+        }
+        if !self.face_apices.is_empty() {
+            for face in self.body_faces(body)? {
+                if let Some(vertex) = self.face_apex(face)? {
+                    push_unique(&mut seen, &mut out, vertex);
+                }
             }
         }
         for &region in &self.body(body)?.regions {
@@ -296,6 +358,17 @@ macro_rules! raw_accessors {
 }
 
 impl RawEditor<'_> {
+    /// Attach an isolated tip vertex after installing the regular boundary loops.
+    pub fn set_face_apex(&mut self, face: FaceId, vertex: VertexId) -> Result<()> {
+        let item = self.model.face(face)?;
+        self.model.validate_apex(item, vertex)?;
+        if self.model.face_apices.contains_key(&face) {
+            return Err(Error::invalid_argument("duplicate face apex"));
+        }
+        self.model.face_apices.insert(face, vertex);
+        Ok(())
+    }
+
     /// Store unchecked co-edge parameter data. The modelling layer validates it.
     pub fn set_fin_geometry(&mut self, fin: FinId, geometry: FinGeometry) -> Result<()> {
         self.model.fin(fin)?;

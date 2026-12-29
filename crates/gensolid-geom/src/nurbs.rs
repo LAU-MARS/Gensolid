@@ -4,7 +4,7 @@
 //! `basis_derivatives` is A2.3; rational derivatives use the quotient rule on the
 //! homogeneous form.
 
-use gensolid_core::{Error, Result};
+use gensolid_core::{Error, Precision, Result};
 use gensolid_math::{Point3, Vec3};
 
 use crate::curve::CurveDerivs;
@@ -175,6 +175,7 @@ fn validate_points_and_weights(points: &[Point3], weights: Option<&[f64]>) -> Re
 /// NURBS curve. Polynomial when `weights` is `None`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BCurve {
+    periodic: bool,
     degree: usize,
     knots: Vec<f64>,
     points: Vec<Point3>,
@@ -192,6 +193,7 @@ impl BCurve {
         validate_knots(degree, points.len(), &knots, "curve")?;
         validate_points_and_weights(&points, weights.as_deref())?;
         Ok(Self {
+            periodic: false,
             degree,
             knots,
             points,
@@ -221,27 +223,57 @@ impl BCurve {
 
     /// Parameter domain `[U_p, U_{n+1}]`.
     pub fn range(&self) -> ParamRange {
-        ParamRange::bounded(self.knots[self.degree], self.knots[self.points.len()])
+        ParamRange {
+            lo: self.knots[self.degree],
+            hi: self.knots[self.points.len()],
+            periodic: self.periodic,
+        }
+    }
+
+    /// Repeat a supplied complete period without changing its knots or poles.
+    /// Only position continuity at the join is required. Multiple knots may
+    /// encode a crease, so derivatives at the join use the right-hand span.
+    pub fn into_periodic(mut self, precision: &Precision) -> Result<Self> {
+        let domain = self.range();
+        let left = self.eval(domain.lo).point;
+        let right = self.eval(domain.hi).point;
+        if !left.is_finite() || !right.is_finite() || left.distance(right) > precision.linear() {
+            return Err(Error::invalid_argument(
+                "periodic curve endpoints do not coincide",
+            ));
+        }
+        self.periodic = true;
+        Ok(self)
     }
 
     /// Reverse the geometry while retaining the numerical parameter domain.
     pub fn reversed(&self) -> Result<Self> {
         let r = self.range();
-        Self::new(
+        let mut reversed = Self::new(
             self.degree,
             self.knots.iter().rev().map(|t| r.lo + (r.hi - t)).collect(),
             self.points.iter().rev().copied().collect(),
             self.weights
                 .as_ref()
                 .map(|w| w.iter().rev().copied().collect()),
-        )
+        )?;
+        reversed.periodic = self.periodic;
+        Ok(reversed)
     }
 
-    /// Point and first derivative at `t` (clamped to the domain).
+    /// Point and first derivative at `t` (wrapped for periodic curves, otherwise clamped).
     pub fn eval(&self, t: f64) -> CurveDerivs {
+        self.eval_in_domain(self.range().normalize(t))
+    }
+
+    /// Upper one-sided limit before periodic reduction.
+    pub(crate) fn upper_limit(&self) -> CurveDerivs {
+        self.eval_in_domain(self.range().hi)
+    }
+
+    fn eval_in_domain(&self, t: f64) -> CurveDerivs {
         let p = self.degree;
         let n = self.points.len() - 1;
-        let t = self.range().normalize(t);
         let span = find_span(n, p, t, &self.knots);
         let ders = basis_derivatives(span, t, p, 1, &self.knots);
         // Rational geometry is invariant under a common weight scale. Normalising
@@ -276,6 +308,7 @@ impl BCurve {
 /// runs along `u` and `j` along `v`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BSurface {
+    periodic: (bool, bool),
     u_degree: usize,
     v_degree: usize,
     u_knots: Vec<f64>,
@@ -308,6 +341,7 @@ impl BSurface {
         validate_knots(v_degree, v_count, &v_knots, "v")?;
         validate_points_and_weights(&points, weights.as_deref())?;
         Ok(Self {
+            periodic: (false, false),
             u_degree,
             v_degree,
             u_knots,
@@ -347,9 +381,43 @@ impl BSurface {
     /// Parameter domains in `u` and `v`.
     pub fn ranges(&self) -> (ParamRange, ParamRange) {
         (
-            ParamRange::bounded(self.u_knots[self.u_degree], self.u_knots[self.u_count]),
-            ParamRange::bounded(self.v_knots[self.v_degree], self.v_knots[self.v_count]),
+            ParamRange {
+                lo: self.u_knots[self.u_degree],
+                hi: self.u_knots[self.u_count],
+                periodic: self.periodic.0,
+            },
+            ParamRange {
+                lo: self.v_knots[self.v_degree],
+                hi: self.v_knots[self.v_count],
+                periodic: self.periodic.1,
+            },
         )
+    }
+
+    /// Mark complete periodic axes after checking their whole boundary
+    /// curves. Equal knot bases and rational weights give the same convex
+    /// coefficients on both sides, so the pole bound applies everywhere.
+    pub fn with_periods(mut self, u: bool, v: bool, p: &Precision) -> Result<Self> {
+        let (ur, vr) = self.ranges();
+        for (wrap, axis, range) in [(u, true, ur), (v, false, vr)] {
+            if !wrap {
+                continue;
+            }
+            let a = self.iso_curve(axis, range.lo)?;
+            let b = self.iso_curve(axis, range.hi)?;
+            if (self.weights.is_some() && a.weights() != b.weights())
+                || a.points()
+                    .iter()
+                    .zip(b.points())
+                    .any(|(x, y)| x.distance(*y) > p.linear())
+            {
+                return Err(Error::unimplemented(
+                    "periodic surface lacks a verified matching seam",
+                ));
+            }
+        }
+        self.periodic = (u, v);
+        Ok(self)
     }
 
     /// Exact rational isoparametric curve. `constant_u` selects a fixed U value.
@@ -358,6 +426,11 @@ impl BSurface {
             (self.ranges().0, self.u_degree, self.u_count, &self.u_knots)
         } else {
             (self.ranges().1, self.v_degree, self.v_count, &self.v_knots)
+        };
+        let parameter = if range.periodic {
+            range.normalize(parameter)
+        } else {
+            parameter
         };
         if !parameter.is_finite() || parameter < range.lo || parameter > range.hi {
             return Err(Error::invalid_argument(
@@ -399,10 +472,16 @@ impl BSurface {
         } else {
             (self.u_degree, self.u_knots.clone())
         };
-        BCurve::new(degree, knots, points, Some(weights))
+        let mut curve = BCurve::new(degree, knots, points, Some(weights))?;
+        curve.periodic = if constant_u {
+            self.periodic.1
+        } else {
+            self.periodic.0
+        };
+        Ok(curve)
     }
 
-    /// Point and first partial derivatives at `(u, v)` (clamped to the domain).
+    /// Point and first partial derivatives, wrapping each periodic parameter.
     pub fn eval(&self, u: f64, v: f64) -> SurfaceDerivs {
         let (ur, vr) = self.ranges();
         let (u, v) = (ur.normalize(u), vr.normalize(v));

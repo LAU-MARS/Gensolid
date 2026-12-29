@@ -174,6 +174,20 @@ pub enum Curve {
     Ellipse(Ellipse),
     /// NURBS curve.
     BCurve(BCurve),
+    /// One regular periodic branch of a cylinder/cylinder intersection.
+    CylinderSection(Box<crate::CylinderSection>),
+    /// One regular periodic branch of the intersection of a plane and torus.
+    TorusSection(Box<crate::TorusSection>),
+    /// Exact composition of a support and its parametric trim.
+    SurfaceTrace(Box<crate::SurfaceTrace>),
+    /// Centre curve of two oriented traces on a tolerant edge.
+    PairedTrace(Box<crate::PairedTrace>),
+    /// A regular component on a cylinder cut by a cone, sphere or torus.
+    QuadricSection(Box<crate::QuadricSection>),
+    /// Contact curve of a rolling-ball blend on its support.
+    BlendContact(Box<crate::BlendContact>),
+    /// Regular graph of a NURBS patch cut by a plane or quadric.
+    PatchSection(Box<crate::PatchSection>),
 }
 
 impl Curve {
@@ -181,8 +195,14 @@ impl Curve {
     pub fn range(&self) -> ParamRange {
         match self {
             Self::Line(_) => ParamRange::UNBOUNDED,
-            Self::Circle(_) | Self::Ellipse(_) => ParamRange::FULL_TURN,
+            Self::TorusSection(c) => c.range(),
+            Self::Circle(_) | Self::Ellipse(_) | Self::BlendContact(_) => ParamRange::FULL_TURN,
+            Self::CylinderSection(c) => c.range(),
             Self::BCurve(c) => c.range(),
+            Self::SurfaceTrace(c) => c.range(),
+            Self::PairedTrace(c) => c.range(),
+            Self::QuadricSection(c) => c.range(),
+            Self::PatchSection(c) => c.range(),
         }
     }
 
@@ -193,6 +213,24 @@ impl Curve {
             Self::Circle(c) => c.eval(t),
             Self::Ellipse(c) => c.eval(t),
             Self::BCurve(c) => c.eval(t),
+            Self::CylinderSection(c) => c.eval(t),
+            Self::TorusSection(c) => c.eval(t),
+            Self::SurfaceTrace(c) => c.eval(t),
+            Self::PairedTrace(c) => c.eval(t),
+            Self::QuadricSection(c) => c.eval(t),
+            Self::BlendContact(c) => c.eval(t),
+            Self::PatchSection(c) => c.eval(t),
+        }
+    }
+
+    /// Parameter knots or subdivision boundaries for tracing the curve.
+    pub fn parameter_knots(&self) -> Option<&[f64]> {
+        match self {
+            Self::BCurve(c) => Some(c.knots()),
+            Self::PatchSection(c) => Some(c.knots()),
+            Self::SurfaceTrace(c) => Some(c.parameter_curve().knots()),
+            Self::PairedTrace(c) => Some(c.knots()),
+            _ => None,
         }
     }
 }

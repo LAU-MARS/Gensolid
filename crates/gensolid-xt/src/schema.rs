@@ -69,10 +69,12 @@ impl EmbeddedSchema {
             let Some(base) = self.definitions.get(&kind) else {
                 continue;
             };
-            if kind == 67 && resolution.definition.source != SchemaSource::EmbeddedUnchanged {
-                return Err(Error::unimplemented(
-                    "edited XT sweep declarations are unsupported",
-                ));
+            if matches!(kind, 56 | 59 | 60 | 67 | 68 | 90 | 91 | 163 | 184)
+                && resolution.definition.source != SchemaSource::EmbeddedUnchanged
+            {
+                return Err(Error::unimplemented(format!(
+                    "edited XT type {kind} declarations are unsupported"
+                )));
             }
             let roles = self
                 .semantic_fields
@@ -168,6 +170,9 @@ impl EmbeddedSchema {
     ) -> Result<()> {
         self.audit(resolutions)?;
         self.audit_nodes(nodes)?;
+        if self.key == crate::automate::KEY {
+            crate::automate::audit_descriptors(nodes)?;
+        }
         for node in nodes {
             let roles = self.semantic_fields.get(&node.node_type);
             if node.definition.source == SchemaSource::EmbeddedFull
@@ -240,7 +245,11 @@ fn type_role(kind: u16) -> Option<&'static str> {
         52 => "CONE",
         53 => "SPHERE",
         54 => "TORUS",
+        56 => "BLENDED_EDGE",
+        59 => "BLEND_BOUND",
+        60 => "OFFSET_SURF",
         67 => "SWEPT_SURF",
+        68 => "SPUN_SURF",
         124 => "B_SURFACE",
         126 => "NURBS_SURF",
         127 => "KNOT_MULT",
@@ -255,7 +264,8 @@ fn type_role(kind: u16) -> Option<&'static str> {
 
 /// Adapter names are independent of input-declared extension names.
 fn field_role(kind: u16, name: &str) -> Option<&'static str> {
-    let geometry = matches!(kind, 30..=32 | 38 | 50..=54 | 67 | 124 | 133 | 134 | 137);
+    let geometry =
+        matches!(kind, 30..=32 | 38 | 50..=54 | 56 | 59 | 60 | 67 | 68 | 124 | 133 | 134 | 137);
     if geometry {
         let common = match name {
             "local_id" => Some("node_id"),
@@ -323,13 +333,31 @@ fn field_role(kind: u16, name: &str) -> Option<&'static str> {
         (51..=54, "axis") => "axis",
         (52, "sin_half_angle") => "sin_half_angle",
         (52, "cos_half_angle") => "cos_half_angle",
+        (56, "blend_kind") => "blend_type",
+        (56, "support_surfaces") => "surface",
+        (56, "spine_curve") => "spine",
+        (56, "offsets") => "range",
+        (56, "weights") => "thumb_weight",
+        (56, "boundary_surfaces") => "boundary",
+        (59, "boundary_index") => "boundary",
+        (59, "blend_surface") => "blend",
+        (60, "basis_surface") => "surface",
+        (60, "offset") => "offset",
         (67, "profile_curve") => "section",
         (67, "sweep_direction") => "sweep",
         (67, "scale") => "scale",
+        (68, "profile_curve") => "profile",
+        (68, "axis_origin") => "base",
+        (68, "axis_direction") => "axis",
+        (68, "start_point") => "start",
+        (68, "end_point") => "end",
+        (68, "start_parameter") => "start_param",
+        (68, "end_parameter") => "end_param",
+        (68, "x_direction") => "x_axis",
         (38, "supporting_surfaces") => "surface",
         (38, "chart_ref") => "chart",
-        (38, "start_limit") => "start",
-        (38, "end_limit") => "end",
+        (38 | 56, "start_limit") => "start",
+        (38 | 56, "end_limit") => "end",
         (40, "base_parameter") => "base_parameter",
         (40, "base_scale") => "base_scale",
         (40, "chart_count") => "chart_count",

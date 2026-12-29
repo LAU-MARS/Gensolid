@@ -131,6 +131,7 @@ pub(crate) fn closest_on_spline(
     precision: &Precision,
 ) -> Result<CurveProjection> {
     let mut best = None;
+    let mut unresolved = false;
     for pair in knots.windows(2) {
         let lo = pair[0].max(range.lo);
         let hi = pair[1].min(range.hi);
@@ -142,16 +143,25 @@ pub(crate) fn closest_on_spline(
         // last representable parameter on the left and the next span covers right.
         let end = if hi < range.hi { hi.next_down() } else { hi };
         if end <= lo {
-            return Err(Error::unimplemented(
-                "knot span has no representable interior",
-            ));
+            // Adjacent floats leave only the lower endpoint on this
+            // half-open span. Search the other spans before deciding if
+            // the lack of an interior could affect the answer.
+            keep_curve(&mut best, curve_sample(&eval, lo, p)?.0);
+            unresolved = true;
+            continue;
         }
         keep_curve(
             &mut best,
             closest_on_curve(&eval, ParamRange::bounded(lo, end), p, precision)?,
         );
     }
-    best.ok_or_else(|| Error::degenerate("spline has no nonempty knot spans"))
+    let best = best.ok_or_else(|| Error::degenerate("spline has no nonempty knot spans"))?;
+    if unresolved && best.distance > precision.solver() {
+        return Err(Error::unimplemented(
+            "knot span has no representable interior",
+        ));
+    }
+    Ok(best)
 }
 
 fn patch_sample(
@@ -301,6 +311,20 @@ pub(crate) fn closest_on_patch(
             }
         }
     }
+    // At corners the active constraints can change on the first step.
+    // If every local seed stalled, try approaching from the next nearest
+    // seeds. Only a converged refinement can become a candidate.
+    if best.is_none() {
+        samples.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+        for seed in samples {
+            if let Some(q) = refine_patch(&eval, (ur, vr), seed, p, precision)?
+                && q.distance <= sampled_distance + precision.solver()
+            {
+                best = Some(q);
+                break;
+            }
+        }
+    }
     let best = best.ok_or_else(|| Error::unimplemented("surface projection did not converge"))?;
     if best.distance > sampled_distance + precision.linear() {
         return Err(Error::unimplemented(
@@ -310,25 +334,145 @@ pub(crate) fn closest_on_patch(
     Ok(best)
 }
 
+/// A positive-weight knot cell lies inside its active control box. The
+/// largest separation on any coordinate axis bounds its distance below.
+fn cell_distance_bound(s: &crate::BSurface, i: usize, j: usize, point: Point3) -> f64 {
+    let (pu, pv) = s.degrees();
+    let (_, nv) = s.counts();
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for a in i - pu..=i {
+        for b in j - pv..=j {
+            let q = s.points()[a * nv + b];
+            for (k, x) in [q.x, q.y, q.z].into_iter().enumerate() {
+                min[k] = min[k].min(x);
+                max[k] = max[k].max(x);
+            }
+        }
+    }
+    [point.x, point.y, point.z]
+        .into_iter()
+        .enumerate()
+        .fold(0., |d, (k, x)| {
+            d.max((min[k] - x).next_down())
+                .max((x - max[k]).next_down())
+        })
+}
+
+// A control box can contain a query far outside the actual patch. Before
+// discarding a failed cell, exclude the entire rectangle with interval
+// bounds. An unresolved box or exhausted budget preserves the failure.
+fn excludes_ball(
+    surface: &crate::BSurface,
+    u: ParamRange,
+    v: ParamRange,
+    center: Point3,
+    radius: f64,
+) -> bool {
+    let mut boxes = vec![(u, v, true)];
+    for _ in 0..MAX_ITERATIONS {
+        let Some((u, v, split_u)) = boxes.pop() else {
+            return true;
+        };
+        let Ok(bounds) = crate::nurbs_bounds::bound_surface(surface, u, v) else {
+            return false;
+        };
+        if bounds
+            .point
+            .into_iter()
+            .zip([center.x, center.y, center.z])
+            .any(|(b, x)| (b.lo() - x).next_down() > radius || (x - b.hi()).next_down() > radius)
+        {
+            continue;
+        }
+        let r = if split_u { u } else { v };
+        let mid = r.lo.midpoint(r.hi);
+        if !(r.lo < mid && mid < r.hi) {
+            return false;
+        }
+        for half in [
+            ParamRange::bounded(r.lo, mid),
+            ParamRange::bounded(mid, r.hi),
+        ] {
+            boxes.push(if split_u {
+                (half, v, false)
+            } else {
+                (u, half, true)
+            });
+        }
+    }
+    boxes.is_empty()
+}
+
+/// Try likely incidences first. Search remaining spans nearest box first,
+/// so a far-away ill-conditioned cell cannot invalidate a closer projection.
 pub(crate) fn closest_on_spline_patch(
-    eval: impl Fn(f64, f64) -> SurfaceDerivs,
-    ranges: (ParamRange, ParamRange),
-    knots: (&[f64], &[f64]),
-    p: Point3,
-    precision: &Precision,
+    surface: &crate::BSurface,
+    point: Point3,
+    p: &Precision,
 ) -> Result<SurfaceProjection> {
-    let span = |pair: &[f64], range: ParamRange| {
-        let lo = pair[0].max(range.lo);
-        let hi = pair[1].min(range.hi);
-        (lo < hi).then(|| ParamRange::bounded(lo, if hi < range.hi { hi.next_down() } else { hi }))
+    let (ku, kv) = surface.knots();
+    let (pu, pv) = surface.degrees();
+    let (nu, nv) = surface.counts();
+    let ranges = surface.ranges();
+    let eval = |u, v| surface.eval(u, v);
+    let err = p.solver();
+    let mut spans = Vec::new();
+    for i in pu..nu {
+        if ku[i] >= ku[i + 1] {
+            continue;
+        }
+        for j in pv..nv {
+            if kv[j] >= kv[j + 1] {
+                continue;
+            }
+            let lower = cell_distance_bound(surface, i, j, point);
+            spans.push((lower, i, j));
+            if lower > err {
+                continue;
+            }
+            let (u, v) = (ku[i].midpoint(ku[i + 1]), kv[j].midpoint(kv[j + 1]));
+            let (seed, _) = patch_sample(&eval, u, v, point)?;
+            if let Some(q) = refine_patch(&eval, ranges, seed, point, p)?
+                && q.distance <= err
+            {
+                return Ok(q);
+            }
+        }
+    }
+    spans.sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+    });
+    let span = |lo: f64, hi: f64, range: ParamRange| {
+        ParamRange::bounded(lo, if hi < range.hi { hi.next_down() } else { hi })
     };
     let mut best: Option<SurfaceProjection> = None;
-    for ur in knots.0.windows(2).filter_map(|pair| span(pair, ranges.0)) {
-        for vr in knots.1.windows(2).filter_map(|pair| span(pair, ranges.1)) {
-            let candidate = closest_on_patch(&eval, ur, vr, p, precision)?;
-            if best.is_none_or(|current| candidate.distance < current.distance) {
-                best = Some(candidate);
+    for (lower, i, j) in spans {
+        if best.is_some_and(|q| lower > q.distance + err) {
+            break;
+        }
+        let ur = span(ku[i], ku[i + 1], ranges.0);
+        let vr = span(kv[j], kv[j + 1], ranges.1);
+        let candidate = match closest_on_patch(eval, ur, vr, point, p) {
+            Err(e)
+                if e.code() == gensolid_core::ErrorCode::Unimplemented
+                    && best.is_some_and(|q| {
+                        excludes_ball(
+                            surface,
+                            ParamRange::bounded(ku[i], ku[i + 1]),
+                            ParamRange::bounded(kv[j], kv[j + 1]),
+                            point,
+                            q.distance + err,
+                        )
+                    }) =>
+            {
+                continue;
             }
+            result => result?,
+        };
+        if best.is_none_or(|current| candidate.distance < current.distance) {
+            best = Some(candidate);
         }
     }
     best.ok_or_else(|| Error::degenerate("surface has no nonempty knot spans"))
