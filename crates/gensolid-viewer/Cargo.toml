@@ -5,6 +5,21 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+default-run = "gensolid-viewer"
+
+[features]
+default = []
+native = [
+    "dep:gensolid-step", "dep:gensolid-mesh",
+    "dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:nvml-wrapper",
+    "dep:winit", "dep:egui", "dep:egui-winit", "dep:egui-wgpu", "dep:rfd",
+]
+
+[[bin]]
+name = "gensolid-viewer-native"
+path = "src/bin/gensolid-viewer-native/main.rs"
+required-features = ["native"]
+
 [dependencies]
 gensolid-core.workspace = true
 gensolid-math.workspace = true
@@ -16,6 +31,22 @@ serde.workspace = true
 serde_json.workspace = true
 gensolid-xt.workspace = true
 spade = "2.15.0"
+gensolid-step = { workspace = true, optional = true }
+gensolid-mesh = { workspace = true, optional = true }
+wgpu = { version = "25.0.2", optional = true }
+bytemuck = { version = "1.22", optional = true }
+pollster = { version = "0.4", optional = true }
+winit = { version = "0.30.12", optional = true }
+egui = { version = "0.32.3", default-features = false, optional = true }
+egui-winit = { version = "0.32.3", default-features = false, optional = true }
+egui-wgpu = { version = "0.32.3", optional = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+rfd = { version = "0.15", default-features = false, optional = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+nvml-wrapper = { version = "0.13", optional = true }
+
 [dev-dependencies]
 gensolid-mesh.workspace = true
 [lints]
