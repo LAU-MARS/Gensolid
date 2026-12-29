@@ -108,9 +108,18 @@ pub(crate) fn read_curve(
         }
         let entity = instance(instances, current)?;
         if entity.components.contains_key("B_SPLINE_CURVE")
-            || entity.type_name == "B_SPLINE_CURVE_WITH_KNOTS"
+            || matches!(
+                entity.type_name.as_str(),
+                "B_SPLINE_CURVE_WITH_KNOTS" | "BEZIER_CURVE"
+            )
         {
-            return read_bcurve(instances, entity).map(Curve::BCurve);
+            return read_bcurve_with(entity, |id| cartesian(instances, id)).map(Curve::BCurve);
+        }
+        if matches!(
+            entity.type_name.as_str(),
+            "TRIMMED_CURVE" | "OFFSET_CURVE_3D" | "POLYLINE"
+        ) {
+            return crate::exchange::curve(instances, current, precision);
         }
         if !matches!(
             entity.type_name.as_str(),
@@ -132,8 +141,8 @@ pub(crate) fn read_curve(
                     ));
                 }
                 enumeration(arg(args, 2)?, &["CURVE_3D", "PCURVE_S1", "PCURVE_S2"])?;
-                // The existing model stores 3D carrier curves. PCURVE trimming is not
-                // substituted with a mesh or an invented spatial approximation.
+                // Resolve the shared 3D carrier here. Document transfer handles
+                // each use's UV geometry separately once the fin is known.
                 current = ref_of(arg(args, 0)?)?;
             }
             "LINE" => {
@@ -183,7 +192,10 @@ pub(crate) fn read_surface(
 ) -> Result<Surface> {
     let entity = instance(instances, id)?;
     if entity.components.contains_key("B_SPLINE_SURFACE")
-        || entity.type_name == "B_SPLINE_SURFACE_WITH_KNOTS"
+        || matches!(
+            entity.type_name.as_str(),
+            "B_SPLINE_SURFACE_WITH_KNOTS" | "BEZIER_SURFACE"
+        )
     {
         return read_bsurface(instances, entity).map(Surface::BSurface);
     }
@@ -245,7 +257,30 @@ fn component<'a>(entity: &'a Instance, name: &str) -> Result<&'a [Value]> {
         .ok_or_else(|| Error::unimplemented(format!("STEP complex entity requires {name}")))
 }
 
-fn read_bcurve(instances: &HashMap<u32, Instance>, entity: &Instance) -> Result<BCurve> {
+pub(crate) fn read_bcurve_with(
+    entity: &Instance,
+    point: impl Fn(u32) -> Result<gensolid_math::Point3>,
+) -> Result<BCurve> {
+    if entity.type_name == "BEZIER_CURVE" || entity.components.contains_key("BEZIER_CURVE") {
+        let base = if entity.components.is_empty() {
+            name_skipped(&entity.args)?
+        } else {
+            component(entity, "B_SPLINE_CURVE")?
+        };
+        fields(base, 5, "BEZIER_CURVE")?;
+        let degree = integer(&base[0])?;
+        let points = refs(&base[1])?
+            .into_iter()
+            .map(point)
+            .collect::<Result<Vec<_>>>()?;
+        let knots = bezier_knots(degree, points.len())?;
+        let weights = entity
+            .components
+            .get("RATIONAL_B_SPLINE_CURVE")
+            .map(|a| nums(arg(a, 0)?))
+            .transpose()?;
+        return BCurve::new(degree, knots, points, weights);
+    }
     let (base, knot_args) = if entity.components.is_empty() {
         let args = name_skipped(&entity.args)?;
         fields(args, 8, "B_SPLINE_CURVE_WITH_KNOTS")?;
@@ -283,7 +318,7 @@ fn read_bcurve(instances: &HashMap<u32, Instance>, entity: &Instance) -> Result<
     let degree = integer(arg(base, 0)?)?;
     let points = refs(arg(base, 1)?)?
         .into_iter()
-        .map(|id| cartesian(instances, id))
+        .map(point)
         .collect::<Result<Vec<_>>>()?;
     let knots = knots(arg(knot_args, 0)?, arg(knot_args, 1)?, degree, points.len())?;
     let weights = entity
@@ -297,8 +332,28 @@ fn read_bcurve(instances: &HashMap<u32, Instance>, entity: &Instance) -> Result<
     BCurve::new(degree, knots, points, weights)
 }
 
+fn bezier_knots(degree: usize, count: usize) -> Result<Vec<f64>> {
+    if degree.checked_add(1) != Some(count) {
+        return Err(Error::parse("STEP Bezier degree/control count mismatch"));
+    }
+    Ok(std::iter::repeat_n(0.0, count)
+        .chain(std::iter::repeat_n(1.0, count))
+        .collect())
+}
+
 fn read_bsurface(instances: &HashMap<u32, Instance>, entity: &Instance) -> Result<BSurface> {
-    let (base, knot_args) = if entity.components.is_empty() {
+    let bezier =
+        entity.type_name == "BEZIER_SURFACE" || entity.components.contains_key("BEZIER_SURFACE");
+    let (base, knot_args) = if bezier {
+        (
+            if entity.components.is_empty() {
+                name_skipped(&entity.args)?
+            } else {
+                component(entity, "B_SPLINE_SURFACE")?
+            },
+            &[][..],
+        )
+    } else if entity.components.is_empty() {
         let args = name_skipped(&entity.args)?;
         fields(args, 12, "B_SPLINE_SURFACE_WITH_KNOTS")?;
         (&args[..7], &args[7..])
@@ -309,7 +364,9 @@ fn read_bsurface(instances: &HashMap<u32, Instance>, entity: &Instance) -> Resul
         )
     };
     fields(base, 7, "B_SPLINE_SURFACE")?;
-    fields(knot_args, 5, "B_SPLINE_SURFACE_WITH_KNOTS component")?;
+    if !bezier {
+        fields(knot_args, 5, "B_SPLINE_SURFACE_WITH_KNOTS component")?;
+    }
     enumeration(
         arg(base, 3)?,
         &[
@@ -329,15 +386,17 @@ fn read_bsurface(instances: &HashMap<u32, Instance>, entity: &Instance) -> Resul
     for value in &base[4..] {
         logical(value)?;
     }
-    enumeration(
-        arg(knot_args, 4)?,
-        &[
-            "UNIFORM_KNOTS",
-            "QUASI_UNIFORM_KNOTS",
-            "PIECEWISE_BEZIER_KNOTS",
-            "UNSPECIFIED",
-        ],
-    )?;
+    if !bezier {
+        enumeration(
+            arg(knot_args, 4)?,
+            &[
+                "UNIFORM_KNOTS",
+                "QUASI_UNIFORM_KNOTS",
+                "PIECEWISE_BEZIER_KNOTS",
+                "UNSPECIFIED",
+            ],
+        )?;
+    }
     let u_degree = integer(arg(base, 0)?)?;
     let v_degree = integer(arg(base, 1)?)?;
     let rows = list(arg(base, 2)?)?;
@@ -357,8 +416,17 @@ fn read_bsurface(instances: &HashMap<u32, Instance>, entity: &Instance) -> Resul
         }
     }
     let v_count = v_count.ok_or_else(|| Error::parse("empty B-spline control net"))?;
-    let u_knots = knots(arg(knot_args, 0)?, arg(knot_args, 2)?, u_degree, u_count)?;
-    let v_knots = knots(arg(knot_args, 1)?, arg(knot_args, 3)?, v_degree, v_count)?;
+    let (u_knots, v_knots) = if bezier {
+        (
+            bezier_knots(u_degree, u_count)?,
+            bezier_knots(v_degree, v_count)?,
+        )
+    } else {
+        (
+            knots(arg(knot_args, 0)?, arg(knot_args, 2)?, u_degree, u_count)?,
+            knots(arg(knot_args, 1)?, arg(knot_args, 3)?, v_degree, v_count)?,
+        )
+    };
     let weights = if let Some(args) = entity.components.get("RATIONAL_B_SPLINE_SURFACE") {
         fields(args, 1, "RATIONAL_B_SPLINE_SURFACE")?;
         let rows = list(arg(args, 0)?)?;

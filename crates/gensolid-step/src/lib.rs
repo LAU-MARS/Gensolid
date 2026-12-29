@@ -1,15 +1,34 @@
-//! STEP exchange for manifold solids with analytic or B-spline geometry.
+//! STEP document reader for solids, sheets, wires and assemblies.
 //!
-//! The reader preserves numeric file coordinates as model units and checks every imported
-//! body. Planar convex solids with finite voids also require certified containment
-//! and separation. Assemblies and unsupported classes are refused explicitly. The
+//! Use [`StepReader`] for unit-aware document transfer with assembly locations,
+//! source mappings, optional repairs and root selection. [`read_solids`] and
+//! [`validity_report`] retain the standalone, source-unit compatibility profile. The
 //! AP203 writer emits planar solids with straight edges and no face holes, including
 //! finite voids whose convex containment and separation can be certified.
 
+mod assembly;
+mod conics;
+mod document;
+mod exchange;
+mod faceted;
 mod geometry;
+mod healing;
+mod metadata;
 mod parse;
+mod pcurve;
+mod rectangular;
 mod report;
+mod shapes;
+mod units;
 mod voids;
+
+pub use assembly::*;
+use document::Transfer;
+pub use document::*;
+use gensolid_topo::EntityRef;
+pub use metadata::*;
+pub use parse::{Instance as StepEntity, Value as StepValue};
+pub use units::{LengthUnit, StepUnits};
 
 pub use report::{StepStatus, StepValidityReport, validity_report};
 
@@ -432,7 +451,7 @@ fn read_unchecked(text: &str, precision: Precision) -> Result<Model> {
     }
     let mut model = Model::new(precision);
     for solid in solids {
-        read_solid(&mut model, &instances, solid)?;
+        read_solid(&mut model, &instances, solid, &mut Transfer::default())?;
     }
     Ok(model)
 }
@@ -535,7 +554,12 @@ fn placement(instances: &HashMap<u32, Instance>, id: u32, precision: &Precision)
     }
 }
 
-fn read_solid(model: &mut Model, instances: &HashMap<u32, Instance>, id: u32) -> Result<BodyId> {
+fn read_solid(
+    model: &mut Model,
+    instances: &HashMap<u32, Instance>,
+    id: u32,
+    transfer: &mut Transfer,
+) -> Result<BodyId> {
     let (shell_id, cavities) = solid_shells(instances, id)?;
     if cavities.is_empty() {
         // Standalone manifold imports retain their original closed-shell scope.
@@ -597,6 +621,8 @@ fn read_solid(model: &mut Model, instances: &HashMap<u32, Instance>, id: u32) ->
             infinite
         };
         let (front, back) = insert_shell_pair(model, empty, solid)?;
+        transfer.map(shell, EntityRef::Shell(front));
+        transfer.map(shell, EntityRef::Shell(back));
         for face in shell_faces(instances, shell)? {
             read_face(
                 model,
@@ -608,9 +634,26 @@ fn read_solid(model: &mut Model, instances: &HashMap<u32, Instance>, id: u32) ->
                 &mut vertex_ids,
                 &mut edge_ids,
                 reversed,
+                transfer,
             )?;
         }
+        // A full sphere has no boundary edges. It cannot be a disconnected
+        // extra face in a closed shell, or have its empty and solid sides swapped.
+        if transfer.extended {
+            let faces = &model.shell(front)?.faces;
+            for &face in faces {
+                let f = model.face(face)?;
+                if f.loops.is_empty()
+                    && (faces.len() != 1 || (f.sense == Sense::Positive) == cavity)
+                {
+                    return Err(Error::invalid_argument(
+                        "invalid closed spherical shell orientation or membership",
+                    ));
+                }
+            }
+        }
     }
+    transfer.vertices(vertex_ids);
     Ok(body)
 }
 
@@ -771,11 +814,19 @@ fn read_face(
     vertex_ids: &mut HashMap<u32, gensolid_topo::VertexId>,
     edge_ids: &mut HashMap<u32, gensolid_topo::EdgeId>,
     reversed: bool,
+    transfer: &mut Transfer,
 ) -> Result<()> {
-    let args = expect_type(instances, id, "ADVANCED_FACE")?;
-    if args.len() < 3 {
-        return Err(Error::parse("ADVANCED_FACE is missing its surface"));
+    let found = instance(instances, id)?;
+    let kind = if transfer.extended && found.type_name == "FACE_SURFACE" {
+        "FACE_SURFACE"
+    } else {
+        "ADVANCED_FACE"
+    };
+    let args = expect_type(instances, id, kind)?;
+    if args.len() != 3 {
+        return Err(Error::parse("invalid STEP face fields"));
     }
+
     let bounds = refs(&args[0])?;
     if bounds.is_empty() {
         return Err(Error::unimplemented(
@@ -784,7 +835,8 @@ fn read_face(
     }
     let same_sense = bool_of(&args[2])? ^ reversed;
     let surface_id = ref_of(&args[1])?;
-    let surface = geometry::read_surface(instances, surface_id, precision)?;
+    let (surface, flip) = exchange::surface(model, instances, surface_id, precision)?;
+    let same_sense = same_sense ^ flip;
     let surface = model.raw().geom_mut().add_surface(surface)?;
     let face = model.raw().insert_face(Face {
         front: Some(outer),
@@ -797,13 +849,24 @@ fn read_face(
             Sense::Negative
         },
     })?;
+    transfer.map(id, EntityRef::Face(face));
+    transfer.map(surface_id, EntityRef::Face(face));
+    let single_bound = bounds.len() == 1;
     for bound in bounds {
+        if transfer.extended
+            && shapes::vertex_loop(model, instances, face, bound, single_bound, transfer)?
+        {
+            continue;
+        }
         read_bound(
-            model, instances, bound, face, precision, vertex_ids, edge_ids, reversed,
+            model, instances, bound, face, precision, vertex_ids, edge_ids, reversed, surface_id,
+            transfer,
         )?;
     }
     model.raw().shell_mut(outer)?.faces.push(face);
-    model.raw().shell_mut(inner)?.faces.push(face);
+    if outer != inner {
+        model.raw().shell_mut(inner)?.faces.push(face);
+    }
     Ok(())
 }
 
@@ -817,6 +880,8 @@ fn read_bound(
     vertex_ids: &mut HashMap<u32, gensolid_topo::VertexId>,
     edge_ids: &mut HashMap<u32, gensolid_topo::EdgeId>,
     reversed: bool,
+    surface_id: u32,
+    transfer: &mut Transfer,
 ) -> Result<()> {
     let found = instance(instances, id)?;
     if found.type_name != "FACE_OUTER_BOUND" && found.type_name != "FACE_BOUND" {
@@ -843,6 +908,8 @@ fn read_bound(
         face,
         fins: Vec::new(),
     })?;
+    transfer.map(id, EntityRef::Loop(loop_id));
+    transfer.map(ref_of(&args[0])?, EntityRef::Loop(loop_id));
     for oriented_id in oriented {
         read_oriented_edge(
             model,
@@ -853,7 +920,12 @@ fn read_bound(
             vertex_ids,
             edge_ids,
             !orientation,
+            surface_id,
+            transfer,
         )?;
+    }
+    if transfer.heal && healing::reorder(model, loop_id)? {
+        transfer.repairs.push(StepRepair::Reordered(loop_id));
     }
     model.raw().face_mut(face)?.loops.push(loop_id);
     Ok(())
@@ -869,6 +941,8 @@ fn read_oriented_edge(
     vertex_ids: &mut HashMap<u32, gensolid_topo::VertexId>,
     edge_ids: &mut HashMap<u32, gensolid_topo::EdgeId>,
     flip: bool,
+    surface_id: u32,
+    transfer: &mut Transfer,
 ) -> Result<()> {
     let args = expect_type(instances, id, "ORIENTED_EDGE")?;
     if args.len() < 4 {
@@ -910,6 +984,21 @@ fn read_oriented_edge(
     })?;
     model.raw().edge_mut(edge)?.fins.push(fin);
     model.raw().loop_mut(loop_id)?.fins.push(fin);
+    let carrier = ref_of(&edge_args[2])?;
+    transfer.map(id, EntityRef::Fin(fin));
+    transfer.map(ref_of(&args[2])?, EntityRef::Edge(edge));
+    transfer.map(carrier, EntityRef::Edge(edge));
+    if transfer.extended {
+        let wrapper = instance(instances, carrier)?;
+        if matches!(
+            wrapper.type_name.as_str(),
+            "SURFACE_CURVE" | "INTERSECTION_CURVE" | "SEAM_CURVE"
+        ) && let Some(Value::Ref(curve)) = wrapper.args.get(1)
+        {
+            transfer.map(*curve, EntityRef::Edge(edge));
+        }
+        transfer.attachments.push((fin, carrier, surface_id));
+    }
     Ok(())
 }
 
@@ -934,7 +1023,32 @@ fn read_edge_curve(
         std::mem::swap(&mut start, &mut end);
     }
     let curve_id = ref_of(&args[2])?;
-    let curve = geometry::read_curve(instances, curve_id, precision)?;
+    let wrapper = instance(instances, curve_id)?;
+    let basis = if matches!(
+        wrapper.type_name.as_str(),
+        "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE"
+    ) {
+        let [Value::Str(_), Value::Ref(basis), _, _] = wrapper.args.as_slice() else {
+            return Err(Error::parse("malformed STEP surface curve"));
+        };
+        *basis
+    } else {
+        curve_id
+    };
+    let curve = if matches!(
+        instance(instances, basis)?.type_name.as_str(),
+        "HYPERBOLA" | "PARABOLA"
+    ) {
+        conics::between(
+            instances,
+            basis,
+            model.vertex(start)?.point,
+            model.vertex(end)?.point,
+            precision,
+        )?
+    } else {
+        geometry::read_curve(instances, curve_id, precision)?
+    };
     let curve = model.raw().geom_mut().add_curve(curve)?;
     let edge = model.raw().insert_edge(Edge {
         fins: Vec::new(),

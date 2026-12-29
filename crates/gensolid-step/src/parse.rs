@@ -313,22 +313,36 @@ fn validate_references(
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Instance {
+/// Parsed STEP record. Complex records use the component map.
+pub struct Instance {
+    /// Uppercase class or COMPLEX.
     pub type_name: String,
+    /// Fields in declaration order.
     pub args: Vec<Value>,
+    /// Indexed fields of a complex entity.
     pub components: HashMap<String, Vec<Value>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Value {
+/// One Part 21 attribute or nested aggregate member.
+pub enum Value {
+    /// String.
     Str(String),
+    /// Finite numeric value.
     Num(f64),
+    /// Entity identifier.
     Ref(u32),
+    /// Boolean.
     Bool(bool),
+    /// Enumeration or unknown logical.
     Enum(String),
+    /// Typed parameter.
     Typed(String, Vec<Value>),
+    /// Derived value.
     Star,
+    /// Omitted optional attribute.
     Unset,
+    /// Ordered aggregate.
     List(Vec<Value>),
 }
 
@@ -624,7 +638,7 @@ impl Cursor<'_> {
                 out.push(c);
             }
         }
-        Ok(out)
+        decode_step_string(out)
     }
 
     fn enumeration(&mut self) -> Result<Value> {
@@ -739,4 +753,60 @@ pub(crate) fn refs(value: &Value) -> Result<Vec<u32>> {
         Value::Ref(id) => Ok(vec![*id]),
         _ => Err(Error::parse("expected a STEP list of references")),
     }
+}
+
+// ISO 10303-21 extended alphabet controls used by many CAD programs for
+// non-ASCII product, material, layer and annotation names.
+fn decode_step_string(s: String) -> Result<String> {
+    if !s.contains('\\') {
+        return Ok(s);
+    }
+    let mut decoded = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some((literal, tail)) = rest.split_once('\\') {
+        decoded.push_str(literal);
+        if let Some(t) = tail.strip_prefix('\\') {
+            decoded.push('\\');
+            rest = t;
+            continue;
+        }
+        let error = || Error::parse("invalid STEP Unicode escape");
+        if let Some(t) = tail.strip_prefix("X\\") {
+            let hex = t.get(..2).ok_or_else(error)?;
+            let b = u8::from_str_radix(hex, 16).map_err(|_| error())?;
+            decoded.push(char::from(b));
+            rest = &t[2..];
+            continue;
+        }
+        let width = if tail.starts_with("X2\\") {
+            4
+        } else if tail.starts_with("X4\\") {
+            8
+        } else {
+            decoded.push('\\');
+            rest = tail;
+            continue;
+        };
+        let (hex, t) = tail[3..].split_once("\\X0\\").ok_or_else(error)?;
+        if !hex.len().is_multiple_of(width) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(error());
+        }
+        let words = hex.as_bytes().chunks_exact(width).map(|b| {
+            let v = std::str::from_utf8(b).map_err(|_| error())?;
+            u32::from_str_radix(v, 16).map_err(|_| error())
+        });
+        if width == 4 {
+            let utf16 = words
+                .map(|w| w.map(|n| n as u16))
+                .collect::<Result<Vec<_>>>()?;
+            decoded.push_str(&String::from_utf16(&utf16).map_err(|_| error())?);
+        } else {
+            for word in words {
+                decoded.push(char::from_u32(word?).ok_or_else(error)?);
+            }
+        }
+        rest = t;
+    }
+    decoded.push_str(rest);
+    Ok(decoded)
 }
