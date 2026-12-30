@@ -111,8 +111,10 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--range", type=int, nargs=2, metavar=("FIRST", "LAST"),
                         help="request a specific inclusive range instead of using cached XT blocks")
-    source.add_argument("--wire441", action="store_true",
+    source.add_argument("--wire441", dest="cohort", action="store_const", const="wire441",
                         help="replay the 441 original wire previews by ID and CRC, fetching missing XT blocks")
+    source.add_argument("--large14", dest="cohort", action="store_const", const="large14",
+                        help="require checked imports and complete meshes for the 14 large XT members")
     args = parser.parse_args()
     if args.normal_cutoff is not None and not -1 <= args.normal_cutoff <= 1:
         parser.error("normal cutoff must be a cosine in [-1, 1]")
@@ -124,9 +126,9 @@ def main():
             parser.error("invalid range")
         catalog.build()
         items = (catalog.item(i) for i in range(first, last + 1))
-    elif args.wire441:
+    elif args.cohort:
         catalog.build()
-        items = iter(catalog.wire_cohort())
+        items = iter(catalog.cohort(args.cohort))
     else:
         if not catalog.DATABASE.exists():
             parser.error("start the gallery at least once or specify --range")
@@ -137,7 +139,7 @@ def main():
         # Keep enough pending work for the other threads while one difficult
         # surface is being triangulated. Results remain in catalogue order.
         while group := list(itertools.islice(items, 2048)):
-            offline = not (args.range or args.wire441)
+            offline = not (args.range or args.cohort)
             for result in pool.map(lambda row: inspect(row, offline=offline, cutoff=args.normal_cutoff), group):
                 counts["total"] += 1
                 counts[result["kind"]] += 1
@@ -150,9 +152,10 @@ def main():
                 if counts["total"] % 128 == 0:
                     print(json.dumps(counts), flush=True)
         print(json.dumps(counts), flush=True)
-    incomplete = args.wire441 and counts["xt-mesh"] + counts["xt-display"] != 441
+    incomplete = args.cohort and counts["xt-mesh"] + counts["xt-display"] != catalog.COHORTS[args.cohort][1]
+    unchecked = args.cohort == "large14" and counts["checked"] != counts["total"]
     return int(not counts["total"] or bool(counts["failed"] or counts["missing_edges"]
-                                           or counts["interior_flags"] or incomplete))
+                                           or counts["interior_flags"] or incomplete or unchecked))
 
 
 if __name__ == "__main__":

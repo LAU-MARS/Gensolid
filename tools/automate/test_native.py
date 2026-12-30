@@ -64,6 +64,16 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(list(preview.cached_ids()), [17])
             self.assertNotEqual(preview.cache_path(self.row | {"xcrc":7}), preview.cache_path(self.row))
 
+    def test_large_members_allow_longer_checked_imports(self):
+        with patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=b"{}")
+            preview.run_xt(b"small")
+            preview.run_xt(bytes(1024 * 1024))
+            short, long = run.call_args_list
+            self.assertEqual(short.args, long.args)
+            self.assertEqual(short.kwargs["timeout"], 20)
+            self.assertGreater(long.kwargs["timeout"], short.kwargs["timeout"])
+
     def test_slow_tessellation_reuses_the_same_xt_bytes(self):
         with (patch.object(catalog, "source", return_value=b"original") as source,
               patch.object(preview, "run_xt",

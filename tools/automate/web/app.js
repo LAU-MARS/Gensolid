@@ -222,12 +222,14 @@ function adjacent(direction){
   else if(next<0 && data.page>1)browse(group,data.page-1,query,-1);
   else if(next>=data.items.length && data.page<data.pages)browse(group,data.page+1,query);
 }
+const cohorts=["wire441","large14"];
+const searchGroup=()=>cohorts.includes(group)?group:"all";
 $("search").onsubmit=e=>{
   e.preventDefault();let q=$("query").value.trim();
   if(/^[0-9]{1,6}$/.test(q))q="#"+q;
-  browse(group==="wire441"?"wire441":"all",1,q);
+  browse(searchGroup(),1,q);
 };
-$("query").onsearch=()=>{if(!$("query").value)browse(group==="wire441"?"wire441":"all");};
+$("query").onsearch=()=>{if(!$("query").value)browse(searchGroup());};
 for(const b of $("filters").querySelectorAll("button"))b.onclick=()=>browse(b.dataset.group);
 $("seeAll").onclick=()=>browse("all");
 $("page").onchange=()=>browse(group,Math.min(data.pages,Math.max(1,Math.floor(Number($("page").value)||1))),query);
@@ -290,5 +292,5 @@ window.addEventListener("resize",()=>{
 });
 const params=new URLSearchParams(location.search);
 const id=Number(params.get("id"));
-const initial=["selection","cached","all","wire441"].includes(params.get("group"))?params.get("group"):(id?"all":"selection");
+const initial=["selection","cached","all",...cohorts].includes(params.get("group"))?params.get("group"):(id?"all":"selection");
 browse(initial, Number(params.get("page"))||Math.ceil(id/12)||1,params.get("q")||"",id);

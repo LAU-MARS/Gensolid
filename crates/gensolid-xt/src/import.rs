@@ -186,6 +186,25 @@ pub(crate) fn source_builtin(input: &[u8], header: &Header) -> Result<Source> {
     })
 }
 
+/// Resolve tolerant fin pairs for display without building or certifying a
+/// body. Only traces carry their entire trim interval on the curve itself.
+/// Index by transmit node, never by arena index or spatial proximity.
+pub(crate) fn fin_traces(input: &[u8]) -> Result<BTreeMap<u32, Curve>> {
+    let precision = Precision::DEFAULT;
+    let source = source_builtin(input, &inspect(input)?)?;
+    let sweeps = source.sweeps.resolve(&source.brep, &precision)?;
+    let fins = crate::fins::prepare(&source.brep, &precision, &sweeps, &source.sweeps)?;
+    let mut traces = BTreeMap::new();
+    for edge in &source.brep.edges {
+        if let Some((curve @ (Curve::SurfaceTrace(_) | Curve::PairedTrace(_)), Sense::Positive)) =
+            fins.edge_curve(edge.id)
+        {
+            traces.insert(edge.source.node_index, curve);
+        }
+    }
+    Ok(traces)
+}
+
 /// Imports text (`.x_t`) or neutral binary (`.x_b`) with a reviewed exact built-in schema.
 ///
 /// Unsupported schemas and unrepresentable geometry return `Unimplemented`.

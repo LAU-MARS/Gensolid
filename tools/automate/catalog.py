@@ -172,7 +172,7 @@ def build():
 # separate HTTP request per tiny file, without allocating the entire archive.
 BLOCK = 512 * 1024
 PAGE = 12
-COHORT = ROOT / "corpus" / "automate-smoke" / "wire-441.csv"
+COHORTS = {"wire441": ("wire-441.csv", 441), "large14": ("large-14.csv", 14)}
 
 
 def connect():
@@ -188,25 +188,32 @@ def item(index):
         return db.execute("select * from parts where id=?", (index,)).fetchone()
 
 
-def wire_cohort():
-    """Resolve the original report by both member position and source CRC."""
-    with COHORT.open(encoding="ascii", newline="") as src:
-        expected = {int(r["id"]): int(r["crc32"], 16) for r in csv.DictReader(src)}
-    if len(expected) != 441:
+def cohort(group):
+    """Resolve a fixed regression set by both member position and source CRC."""
+    filename, count = COHORTS[group]
+    manifest = ROOT / "corpus" / "automate-smoke" / filename
+    with manifest.open(encoding="ascii", newline="") as src:
+        members = list(csv.DictReader(src))
+    expected = {int(r["id"]): int(r["crc32"], 16) for r in members}
+    if len(expected) != count or len(members) != count:
         raise ValueError("Incomplete XT regression manifest")
     with closing(connect()) as db:
         keys = ",".join("?" for _ in expected)
         rows = db.execute(f"select * from parts where id in ({keys}) order by id",
                           tuple(expected)).fetchall()
     if {r["id"]: r["xcrc"] for r in rows} != expected:
-        raise ValueError("The catalogue does not match the original 441 XT members")
+        raise ValueError(f"The catalogue does not match the original {count} XT members")
     return rows
+
+
+def wire_cohort():
+    return cohort("wire441")
 
 
 def query(page, text="", group="all", *, cached_ids=None):
     filters, params = [], []
-    if group == "wire441":
-        cached_ids = (row["id"] for row in wire_cohort())
+    if group in COHORTS:
+        cached_ids = (row["id"] for row in cohort(group))
         filters.append("id in (select id from visited)")
     elif group == "cached" and cached_ids is not None:
         filters.append("id in (select id from visited)")

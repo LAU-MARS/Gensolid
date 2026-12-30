@@ -83,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.result(dict(total=len(items), page=1, pages=1, pageSize=catalog.PAGE,
                                  items=items, all=catalog.COUNTS["parasolid"]))
                 return
-            if group not in ("all", "cached", "wire441"):
+            if group not in ("all", "cached") and group not in catalog.COHORTS:
                 raise ValueError("Unknown part group")
             ids = preview.cached_ids() if group == "cached" else None
             self.result(catalog.query(int(options.get("page", [1])[0]), options.get("q", [""])[0],

@@ -21,7 +21,7 @@ HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CONVERT = threading.BoundedSemaphore(4)
 LOCKS = [threading.Lock() for _ in range(257)]
 # Never read cached scenes or format selectors from earlier, mixed-source galleries.
-CACHE_VERSION = "native-xt-v12"
+CACHE_VERSION = "native-xt-v13"
 KINDS = ("xt-mesh", "xt-display", "xt-partial", "xt-wire")
 
 
@@ -36,8 +36,11 @@ def run_xt(data, *, faces=False, wire=False):
         command.append("--faces-or-wire" if wire else "--faces")
     elif wire:
         command.append("--wire")
+    # Large XT imports can take longer than the interactive budget even
+    # when they succeed. Give them the same time as the face/edge retry.
+    timeout = 90 if wire or len(data) >= 1024 * 1024 else 20
     proc = subprocess.run(command, input=data, capture_output=True,
-                          timeout=90 if wire else 20, creationflags=HIDDEN)
+                          timeout=timeout, creationflags=HIDDEN)
     if proc.returncode:
         raise ValueError(proc.stderr.decode("utf8", "replace").strip()[:500] or
                          f"XT parser exited with status {proc.returncode}")

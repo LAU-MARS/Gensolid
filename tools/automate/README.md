@@ -14,6 +14,7 @@ python tools/automate/serve.py --open
 
 - “全部”含 451,967 件。编号按压缩包顺序从 1 开始，可搜索 `#122`、文件名或 ID 片段。点击“已缓存”查看本机保存过的原生预览。
 - [原线框 441 件](http://127.0.0.1:8787/?group=wire441&page=1&id=14) 只显示首次审计中仅有线框的零件，搜索也限定在这组零件内。分组使用[原件编号与 CRC32](../../corpus/automate-smoke/wire-441.csv)，所有零件都走相同的解析流程。
+- [大文件 14 件](http://127.0.0.1:8787/?group=large14&page=1&id=29522) 收录 2,219 件大文件回归中新增通过原生体检查的零件。两页共 14 件，按[编号和 CRC32](../../corpus/automate-smoke/large-14.csv) 核对原件，支持组内搜索。#220398 顶部仍有 72 段修剪边的相邻三角形法线接近相反，需进一步核对。
 - 点击缩略图放大，左右方向键切换零件。拖动旋转，滚轮缩放，右键或 Shift 拖动平移。按 F 或双击适合窗口。
 - “下载 XT”返回原始文件。读取时核对压缩包内的文件名、长度和 CRC32。展开解析信息可查看完整 schema、CRC32 和当前预览的限制。
 
@@ -49,7 +50,7 @@ cargo test --locked -p gensolid-xt --test automate_checked
 
 只有文件中的所有体都通过默认 `check_body`，且没有跳过几何检查，才计为 `Checked`。曲面交线需要从支撑曲面求得，并与 XT 给出的分支和方向吻合。边的两侧各有参数曲线时，导入器会保留两侧曲线，核对端点及整段误差。预览的 `kind` 只说明如何绘制，不能单独证明实体有效。图库的限时预览回退也可能让本可通过检查的文件显示为未确认。
 
-`native-xt-v12` 按需重新生成预览和检查状态。原始 XT 缓存和旧版预览文件均保留。
+`native-xt-v13` 按需重新生成预览和检查状态。原始 XT 缓存和旧版预览文件均保留。大小达到 1 MiB 的 XT 首次解析时限为 90 秒，较小文件仍为 20 秒。
 
 对于没有共享三维曲线的双侧容差边，导入器会沿边的正方向匹配两侧参数，验证整个区间。若任一侧都不能单独充当公共边，可以用两条曲面轨迹在对应参数处的中点定义空间曲线。每一侧到公共边的距离都须在原始边公差内。无法确定交线分支或误差界时，预览不会标为已通过检查。
 
@@ -67,6 +68,12 @@ python tools/automate/audit.py --wire441 --normal-cutoff=-0.9999 --output target
 
 `native-xt-v5` 有 18 件触发了 1,004 次面内告警，其中包括边界索引不一致引起的误报。`native-xt-v9` 用同一判据复测 441 件，面内告警为 0。原 18 件的 `worst_interior_dot` 均为正数，薄楔 #451966 的两段锐边保留在 `trim_flags` 中。
 
-用 `python tools/automate/audit.py --wire441 --output target/automate/wire-441.jsonl` 复测这批原件，程序会校验编号与 CRC32，任一零件未生成完整网格即返回非零退出码。也可为 `audit.py` 添加 `--range 1 12` 检查指定范围。这两种模式允许按需联网补齐 XT 数据块。若需显式缓存一个范围，可运行 `python tools/automate/serve.py --batch 1 12`，失败记录写入缓存目录的 `failures.jsonl`。范围均包含两个端点。
+用 `python tools/automate/audit.py --wire441 --output target/automate/wire-441.jsonl` 复测这批原件，程序会校验编号与 CRC32，任一零件未生成完整网格即返回非零退出码。也可为 `audit.py` 添加 `--range 1 12` 检查指定范围。指定分组或范围时允许按需联网补齐 XT 数据块。若需显式缓存一个范围，可运行 `python tools/automate/serve.py --batch 1 12`，失败记录写入缓存目录的 `failures.jsonl`。范围均包含两个端点。
+
+复测大文件分组时，以下命令要求 14 件都通过实体检查并生成完整网格。对于没有共享三维曲线、两侧参数曲线均无法直接采样的边，预览器会按原始 XT 节点编号查找导入器从两侧修剪曲线验证得到的空间轨迹。线框和按面预览可以独立使用这些轨迹，实体检查结果仍由 `check_body` 决定。
+
+```sh
+python tools/automate/audit.py --large14 --normal-cutoff=-0.9999 --output target/automate/large-14.jsonl
+```
 
 `xt_preview` 从标准输入读取一个 XT，向标准输出写 JSON。默认先尝试校验导入及细分，再按原始 XT 面生成显示网格。加 `--strict` 要求导入通过检查，`--faces` 单独测试按面生成网格，`--faces-or-wire` 允许按面失败时返回边线，`--wire` 单独检查原始曲线采样。

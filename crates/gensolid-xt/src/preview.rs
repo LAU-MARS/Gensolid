@@ -2,6 +2,7 @@
 pub mod surface;
 mod thread;
 pub mod topology;
+mod traces;
 
 use crate::import::parser_error;
 use crate::preview_schema::base;
@@ -13,6 +14,7 @@ use parasolid_core::{
 };
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use traces::FinTraces;
 
 type Nodes<'a> = HashMap<u32, &'a RawNode>;
 type Ends = Option<(Point3, Point3)>;
@@ -771,7 +773,12 @@ fn polyline(nodes: &Nodes, fin: &RawNode, c: &RawNode, fine: bool) -> Option<Vec
 
 // The flag reverses the carrier samples into positive edge order. Even if
 // only one tolerant fin has a supported pcurve, both sides use this one path.
-fn edge_samples(nodes: &Nodes, e: &RawNode, fine: bool) -> Option<(Vec<Point3>, bool)> {
+fn edge_samples(
+    nodes: &Nodes,
+    e: &RawNode,
+    fine: bool,
+    traces: &FinTraces<'_>,
+) -> Option<(Vec<Point3>, bool)> {
     let fin = link(nodes, e, "fin_ref")?;
     // A tolerant edge may have only per-fin parameter curves. Either
     // adjacent surface can supply the samples if its mate is unsupported.
@@ -797,6 +804,16 @@ fn edge_samples(nodes: &Nodes, e: &RawNode, fine: bool) -> Option<(Vec<Point3>, 
                 let free_ring = matches!(field(f, "end_vertex")?, [V::PointerIndex(0)]);
                 polyline(nodes, f, c, fine).map(|p| (p, negative(c) != (free_ring && negative(f))))
             })
+        })
+        .or_else(|| {
+            // Both fin-local paths failed. The importer can still lift the
+            // pair on procedural supports in positive edge order.
+            if !matches!(field(e, "curve_ref")?, [V::PointerIndex(0)]) {
+                return None;
+            }
+            link(nodes, fin, "curve_ref")?;
+            link(nodes, link(nodes, fin, "radial_fin")?, "curve_ref")?;
+            Some((traces.samples(e.index, fine)?, false))
         })
 }
 
@@ -830,8 +847,8 @@ impl WirePreview {
         true
     }
 
-    fn edge(&mut self, nodes: &Nodes, e: &RawNode) -> Option<()> {
-        let (samples, _) = edge_samples(nodes, e, false)?;
+    fn edge(&mut self, nodes: &Nodes, e: &RawNode, traces: &FinTraces<'_>) -> Option<()> {
+        let (samples, _) = edge_samples(nodes, e, false, traces)?;
         self.add(&samples).then_some(())
     }
     // A complete sphere or torus can have no boundary edges. Draw a sparse
@@ -898,6 +915,7 @@ fn read_document(input: &[u8]) -> gensolid_core::Result<parasolid_core::XtDocume
 /// to construct a checked kernel model.
 pub fn read_wire_preview(input: &[u8]) -> gensolid_core::Result<WirePreview> {
     let doc = read_document(input)?;
+    let traces = FinTraces::new(input);
     let mut wire = WirePreview {
         bodies: doc.nodes.iter().filter(|n| n.node_type == 12).count(),
         schema: doc.header.schema_key,
@@ -905,7 +923,7 @@ pub fn read_wire_preview(input: &[u8]) -> gensolid_core::Result<WirePreview> {
     };
     let nodes: Nodes = doc.nodes.iter().map(|n| (n.index, n)).collect();
     for e in &doc.nodes {
-        if e.node_type == 16 && wire.edge(&nodes, e).is_none() {
+        if e.node_type == 16 && wire.edge(&nodes, e, &traces).is_none() {
             wire.missing += 1;
         }
         if e.node_type == 14

@@ -1,7 +1,7 @@
 //! Source-indexed face boundaries for display. This reader never constructs a
 //! kernel body, changes topology, or certifies the source's geometric validity.
 use super::surface::{self, SurfaceHint};
-use super::{Nodes, V, edge_samples, field, link, negative, read_document, xyz};
+use super::{FinTraces, Nodes, V, edge_samples, field, link, negative, read_document, xyz};
 use gensolid_core::{Error, ErrorCode, Precision, Result};
 use gensolid_math::Point3;
 use parasolid_core::RawNode;
@@ -376,6 +376,7 @@ fn edge_path(
     points: &mut Vec<Point3>,
     fine: bool,
     coordinated: Option<&Vec<Point3>>,
+    traces: &FinTraces<'_>,
 ) -> Result<Vec<usize>> {
     let fin = node(nodes, pointer(edge, "fin_ref")?, 17)?;
     let mate = node(nodes, pointer(fin, "radial_fin")?, 17)?;
@@ -392,7 +393,7 @@ fn edge_path(
     let (mut samples, reverse) = coordinated
         .cloned()
         .map(|q| (q, false))
-        .or_else(|| edge_samples(nodes, edge, fine))
+        .or_else(|| edge_samples(nodes, edge, fine, traces))
         .ok_or_else(|| {
             Error::unimplemented(format!("XT edge {} has no supported trim", edge.index))
         })?;
@@ -602,6 +603,7 @@ fn coarse_edges(
 /// or implicit replacement of unsupported edges is performed.
 pub fn read_faces(input: &[u8]) -> Result<FacePreview> {
     let doc = read_document(input)?;
+    let traces = FinTraces::new(input);
     let nodes: Nodes = doc.nodes.iter().map(|n| (n.index, n)).collect();
     let mut points = Vec::new();
     let mut vertices = HashMap::new();
@@ -638,6 +640,7 @@ pub fn read_faces(input: &[u8]) -> Result<FacePreview> {
                 &mut points,
                 refine.contains(&edge.index),
                 coordinated.get(&edge.index),
+                &traces,
             )?;
             for pair in path.windows(2) {
                 lines.extend_from_slice(pair);
