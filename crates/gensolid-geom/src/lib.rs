@@ -19,6 +19,8 @@ mod cylinder_section;
 pub mod cylindrical_offset;
 pub mod intersect;
 pub mod loft;
+mod normal_offset;
+pub use normal_offset::{NormalOffset, OffsetSection};
 pub mod nurbs;
 pub mod nurbs_bounds;
 pub mod nurbs_curve_ops;
@@ -45,7 +47,7 @@ pub use certified_ssi::{
     certify_nurbs_ssi, circle_to_bcurve, ellipse_to_bcurve, intersect_curve_surface_certified,
     intersect_surfaces_certified,
 };
-pub use curve::{Circle, Curve, CurveDerivs, Ellipse, Line};
+pub use curve::{Circle, ConicArc, Curve, CurveDerivs, Ellipse, Line, Ray};
 pub use cylinder_section::CylinderSection;
 pub use intersect::{
     IntersectionCase, IntersectionScore, IntersectionSet, analytic_intersection_score,
@@ -56,11 +58,13 @@ pub use paired_trace::PairedTrace;
 pub use param::ParamRange;
 pub use patch_section::PatchSection;
 pub use quadric_section::QuadricSection;
-pub use rolling_ball::{BlendContact, RollingBall};
+pub use rolling_ball::{BlendContact, BlendSection, RollingBall};
 pub use store::{
     CurveId, CurveProjection, GeomStore, ProjectionKind, SurfaceId, SurfaceProjection,
 };
-pub use surface::{Cone, Cylinder, Plane, Sphere, Spun, Surface, SurfaceDerivs, Swept, Torus};
+pub use surface::{
+    Cone, Cylinder, Plane, Sphere, Spindle, Spun, Surface, SurfaceDerivs, Swept, Torus,
+};
 pub use surface_trace::SurfaceTrace;
 pub use torus_section::TorusSection;
 

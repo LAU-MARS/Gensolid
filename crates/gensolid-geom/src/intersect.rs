@@ -200,9 +200,12 @@ pub fn intersect_curve_surface(
         (Curve::BCurve(_), _) | (_, Surface::BSurface(_)) => Err(Error::unimplemented(
             "NURBS intersection is not implemented",
         )),
-        (_, Surface::Swept(_) | Surface::Spun(_) | Surface::RollingBall(_)) => Err(
-            Error::unimplemented("intersection with a procedural surface is not implemented"),
-        ),
+        (
+            _,
+            Surface::Swept(_) | Surface::Spun(_) | Surface::RollingBall(_) | Surface::Offset(_),
+        ) => Err(Error::unimplemented(
+            "intersection with a procedural surface is not implemented",
+        )),
         _ => Err(Error::unimplemented(
             "this curve-surface pair has no complete intersection",
         )),
@@ -407,7 +410,7 @@ fn curve_hit_samples(
 fn surface_witnesses(surface: &Surface, precision: &Precision) -> Result<Vec<Point3>> {
     if matches!(
         surface,
-        Surface::Swept(_) | Surface::Spun(_) | Surface::RollingBall(_)
+        Surface::Swept(_) | Surface::Spun(_) | Surface::RollingBall(_) | Surface::Offset(_)
     ) {
         return Err(Error::unimplemented(
             "overlap surface witnesses require the procedural profile store",
@@ -474,12 +477,14 @@ fn samples(hit: &IntersectionSet, precision: &Precision) -> Result<Vec<Point3>> 
             for curve in curves {
                 let ts: Vec<f64> = match curve {
                     Curve::Line(_) => vec![-1.0, 0.0, 1.0],
-                    Curve::Circle(_)
-                    | Curve::Ellipse(_)
-                    | Curve::QuadricSection(_)
-                    | Curve::BlendContact(_) => (0..8).map(|i| TAU * i as f64 / 8.0).collect(),
-                    Curve::TorusSection(c) => {
-                        let r = c.range();
+                    Curve::Ray(r) => (0..=2)
+                        .map(|k| r.end() + r.direction() * f64::from(k))
+                        .collect(),
+                    Curve::Circle(_) | Curve::Ellipse(_) | Curve::QuadricSection(_) => {
+                        (0..8).map(|i| TAU * i as f64 / 8.0).collect()
+                    }
+                    Curve::BlendContact(_) | Curve::TorusSection(_) | Curve::ConicArc(_) => {
+                        let r = curve.range();
                         (0..=8)
                             .map(|i| r.lo + (r.hi - r.lo) * i as f64 / 8.)
                             .collect()
@@ -493,6 +498,8 @@ fn samples(hit: &IntersectionSet, precision: &Precision) -> Result<Vec<Point3>> 
                     Curve::BCurve(_)
                     | Curve::SurfaceTrace(_)
                     | Curve::PairedTrace(_)
+                    | Curve::BlendSection(_)
+                    | Curve::OffsetSection(_)
                     | Curve::PatchSection(_) => {
                         let range = curve.range();
                         let mut parameters = Vec::new();

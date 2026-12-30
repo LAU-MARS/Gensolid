@@ -5,6 +5,7 @@
 pub(super) mod align;
 mod bound;
 use super::{Side, lookup};
+pub(crate) use bound::spline as derivatives;
 use gensolid_core::{Error, Precision, Result};
 use gensolid_geom::{BCurve, Circle, Curve, Line, PairedTrace, ParamRange, Surface};
 use gensolid_math::Interval as I;
@@ -65,7 +66,10 @@ fn eval(s: &Surface, q: Point3) -> Result<Point3> {
         Surface::Cone(s) => s.eval(u, v),
         Surface::Sphere(s) => s.eval(u, v),
         Surface::Torus(s) => s.eval(u, v),
+        Surface::Spindle(s) => s.eval(u, v),
         Surface::BSurface(s) => s.eval(u, v),
+        Surface::Offset(s) => s.eval(u, v),
+        Surface::RollingBall(s) => s.eval(u, v),
         _ => return Err(Error::unimplemented("unsupported XT fin support surface")),
     };
     if !d.point.is_finite() {
@@ -169,6 +173,15 @@ fn simple_lift(s: &Support, c: &BCurve, p: &Precision) -> Result<Option<Carrier>
     if !affine(c) || (!fixed_u && !fixed_v) {
         return Ok(None);
     }
+    // An unwrapped interval can span two different knot ranges of
+    // a periodic profile. Preserve the composition through the seam.
+    if let Support::Spin(Curve::BCurve(profile), ..) | Support::Sweep(Curve::BCurve(profile), ..) =
+        s
+        && profile.range().periodic
+        && (a.x.min(b.x) < profile.range().lo || a.x.max(b.x) > profile.range().hi)
+    {
+        return Ok(None);
+    }
     let s = match s {
         Support::Spin(_, o, k) if fixed_u => {
             let start = s.point(a)?;
@@ -193,7 +206,7 @@ fn simple_lift(s: &Support, c: &BCurve, p: &Precision) -> Result<Option<Carrier>
             }
             return spline(lifted, p).map(Some);
         }
-        Support::Spin(Curve::Line(_), _, _) => {
+        Support::Spin(Curve::Line(_) | Curve::Ray(_), _, _) => {
             return spline(
                 BCurve::new(1, c.knots().to_vec(), vec![s.point(a)?, s.point(b)?], None)?,
                 p,
@@ -229,6 +242,9 @@ fn simple_lift(s: &Support, c: &BCurve, p: &Precision) -> Result<Option<Carrier>
         };
         let iso = bs.iso_curve(fixed_u, fixed)?;
         if lo.min(hi) < iso.range().lo || lo.max(hi) > iso.range().hi {
+            if iso.range().periodic {
+                return Ok(None);
+            }
             return Err(Error::unimplemented(
                 "XT fin isoparameter outside spline domain",
             ));
@@ -273,32 +289,94 @@ fn simple_lift(s: &Support, c: &BCurve, p: &Precision) -> Result<Option<Carrier>
     .map(Some)
 }
 
-fn lift(s: &Support, c: &BCurve, p: &Precision) -> Result<Carrier> {
-    if let Some(result) = simple_lift(s, c, p)? {
-        return Ok(result);
-    }
+pub(super) fn trace(s: &Support, c: &BCurve, p: &Precision) -> Result<gensolid_geom::SurfaceTrace> {
+    require_continuity(c)?;
     let trace = match s {
         Support::Surface(surface) => gensolid_geom::SurfaceTrace::new(surface, c.clone())?,
-        Support::Spin(..) => return Err(Error::unimplemented("unsupported XT fin spin trim")),
+        Support::Spin(profile, origin, axis) => {
+            gensolid_geom::SurfaceTrace::spun(profile, *origin, *axis, c.clone(), p)?
+        }
         Support::Sweep(profile, axis) => {
             gensolid_geom::SurfaceTrace::swept(profile, *axis, c.clone())?
         }
     };
+    Ok(trace)
+}
+
+fn lift(s: &Support, c: &BCurve, p: &Precision) -> Result<Carrier> {
+    if let Some(result) = simple_lift(s, c, p)? {
+        return Ok(result);
+    }
+    let trace = trace(s, c, p)?;
     Ok(Carrier {
         range: c.range(),
         curve: Curve::SurfaceTrace(Box::new(trace)),
     })
 }
 
-// Decimal XT trim limits and knot limits are stored separately. An
-// endpoint one rounding step beyond a patch can prevent even an exact
-// isocurve from being extracted. Only reconcile round-off, charging the
-// entire spatial displacement to this edge, never increasing its radius.
+// An interior control point can be outside a patch even when the complete
+// UV trace is in its domain. Subdivide just those basis functions. A
+// degree-fold knot fixes the actual position, so there is nothing more to
+// gain once the interior knots of a pole's support all coincide.
+pub(super) fn tighten_hull(
+    c: &mut BCurve,
+    u: ParamRange,
+    v: ParamRange,
+    p: &Precision,
+) -> Result<()> {
+    let d = c.degree();
+    if d < 2 {
+        return Ok(());
+    }
+    let periodic = c.range().periodic;
+    let outside = |x: f64, r: ParamRange| !r.periodic && (x < r.lo || x > r.hi);
+    for _ in 0..128 {
+        let knots = c.knots();
+        let Some((a, b)) = c.points().iter().enumerate().find_map(|(i, q)| {
+            let (a, b) = (knots[i + 1], knots[i + d]);
+            ((outside(q.x, u) || outside(q.y, v)) && a < b).then_some((a, b))
+        }) else {
+            break;
+        };
+        let m = a.midpoint(b);
+        if !(a < m && m < b) {
+            break;
+        }
+        let n = knots.partition_point(|&x| x <= m) - knots.partition_point(|&x| x < m);
+        if n >= d {
+            break;
+        }
+        *c = c.insert_knots(&vec![m; d - n])?;
+    }
+    if periodic && !c.range().periodic {
+        *c = c.clone().into_periodic(p)?;
+    }
+    Ok(())
+}
+
+// Decimal XT limits can also differ from knot limits by rounding. The
+// support's two parameters can have very different units and spans. Use
+// the actual spatial derivative bounds to decide solver accuracy and
+// charge the entire displacement to the edge, never increasing its radius.
 fn reconcile_domain(s: &Support, uv: &mut BCurve, p: &Precision) -> Result<f64> {
-    let Support::Surface(Surface::BSurface(patch)) = s else {
-        return Ok(0.);
+    let (u, v) = match s {
+        Support::Spin(c @ (Curve::ConicArc(_) | Curve::Ray(_)), ..) => {
+            (c.range(), ParamRange::FULL_TURN)
+        }
+        Support::Surface(Surface::Spindle(s)) => (ParamRange::FULL_TURN, s.meridian_range()),
+        Support::Sweep(Curve::BCurve(c), _) | Support::Spin(Curve::BCurve(c), ..) => {
+            (c.range(), ParamRange::UNBOUNDED)
+        }
+        Support::Surface(Surface::BSurface(patch)) => patch.ranges(),
+        Support::Surface(Surface::Offset(patch)) => patch.ranges(),
+        Support::Surface(Surface::RollingBall(ball)) => ball.ranges(),
+        Support::Surface(Surface::Sphere(_)) => {
+            let pole = std::f64::consts::FRAC_PI_2;
+            (ParamRange::FULL_TURN, ParamRange::bounded(-pole, pole))
+        }
+        _ => return Ok(0.),
     };
-    let (u, v) = patch.ranges();
+    tighten_hull(uv, u, v, p)?;
     let clamp = |x: f64, r: ParamRange| if r.periodic { x } else { r.normalize(x) };
     let mut shifts = [0.0_f64; 2];
     for q in uv.points() {
@@ -311,11 +389,6 @@ fn reconcile_domain(s: &Support, uv: &mut BCurve, p: &Precision) -> Result<f64> 
     }
     if shifts.iter().all(|&delta| delta <= 0.) {
         return Ok(0.);
-    }
-    if shifts[0] > (u.hi - u.lo) * p.angular() || shifts[1] > (v.hi - v.lo) * p.angular() {
-        return Err(Error::unimplemented(
-            "XT fin leaves the spline support domain",
-        ));
     }
     let poles = uv
         .points()
@@ -336,9 +409,12 @@ fn reconcile_domain(s: &Support, uv: &mut BCurve, p: &Precision) -> Result<f64> 
     let [du, dv, ..] = bound::bounds(s, &fixed)?;
     let error = (I::point(du) * I::point(shifts[0]) + I::point(dv) * I::point(shifts[1])).hi();
     if !error.is_finite() || error > p.solver() {
-        return Err(Error::unimplemented(
-            "XT fin domain shift exceeds solver accuracy",
-        ));
+        return Err(Error::unimplemented(match s {
+            Support::Sweep(..) => "XT fin exceeds sweep profile domain",
+            Support::Spin(..) => "XT fin exceeds the spin profile domain",
+            Support::Surface(Surface::Sphere(_)) => "XT fin exceeds sphere latitude range",
+            _ => "XT fin leaves the spline support domain",
+        }));
     }
     *uv = fixed;
     Ok(error)
@@ -405,6 +481,13 @@ fn select(
     for side in sides {
         let s = lookup(surfaces, side.surface)?;
         require_continuity(&side.uv)?;
+        let seam = bound::seam_cost(s, &side.uv, p)?;
+        if seam > 0. {
+            budget = (I::point(budget) - I::point(seam)).lo();
+            if budget <= 0. {
+                return Err(Error::unimplemented("XT fin has no seam allowance"));
+            }
+        }
         let r = side.uv.range();
         for (t, point) in [r.lo, r.hi].into_iter().zip(side.endpoints) {
             if !point.is_finite() || s.point(side.uv.eval(t).point)?.distance(point) > tol {

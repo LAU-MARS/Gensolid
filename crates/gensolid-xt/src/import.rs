@@ -154,17 +154,25 @@ pub(crate) fn source_builtin(input: &[u8], header: &Header) -> Result<Source> {
                 parasolid_core::parse_xb(input, &provider, DocumentLimits::default())
                     .map_err(parser_error)?;
             provider.prepare(&document.schemas, &mut document.nodes)?;
+            let sweeps = crate::automate::Sweeps::read(&document.nodes)?;
+            if header.schema == crate::automate::KEY {
+                crate::automate::prepare_boundary_points(&mut document.nodes);
+            }
             return Ok(Source {
                 brep: source::map_xb_brep(&document).map_err(parser_error)?,
-                sweeps: crate::automate::Sweeps::read(&document.nodes)?,
+                sweeps,
             });
         }
         let mut document = parasolid_core::parse_xt(input, &provider, DocumentLimits::default())
             .map_err(parser_error)?;
         provider.prepare(&document.schemas, &mut document.nodes)?;
+        let sweeps = crate::automate::Sweeps::read(&document.nodes)?;
+        if header.schema == crate::automate::KEY {
+            crate::automate::prepare_boundary_points(&mut document.nodes);
+        }
         return Ok(Source {
             brep: source::map_xt_brep(&document).map_err(parser_error)?,
-            sweeps: crate::automate::Sweeps::read(&document.nodes)?,
+            sweeps,
         });
     }
     let key = SchemaKey::parse(&header.schema).map_err(parser_error)?;
@@ -471,6 +479,25 @@ pub(crate) fn surface(source: &source::SurfaceGeometry, precision: &Precision) -
             major_radius,
             minor_radius,
             x_axis,
+        } if major_radius.total_cmp(minor_radius).is_eq()
+            || (gensolid_math::Interval::point(*minor_radius)
+                - gensolid_math::Interval::point(*major_radius))
+            .sign()
+                == Some(gensolid_math::Sign::Positive) =>
+        {
+            Ok(Surface::Spindle(gensolid_geom::Spindle::new(
+                frame(*center, *axis, *x_axis, precision)?,
+                *major_radius,
+                *minor_radius,
+                precision,
+            )?))
+        }
+        K::Torus {
+            center,
+            axis,
+            major_radius,
+            minor_radius,
+            x_axis,
         } => Ok(Surface::Torus(Torus::new(
             frame(*center, *axis, *x_axis, precision)?,
             *major_radius,
@@ -540,7 +567,7 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
             "XT wire/acorn geometry is not covered by the kernel body checker",
         ));
     }
-    let fin_data = crate::fins::prepare(source, &precision, &sweeps)?;
+    let mut fin_data = crate::fins::prepare(source, &precision, &sweeps, &input.sweeps)?;
     let mut model = Model::new(precision);
     let mut raw = model.raw();
     let mut curves = BTreeMap::new();
@@ -553,9 +580,19 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
             continue;
         }
         let carrier = match geometry.kind {
+            source::CurveKind::SurfaceParametric { .. } => fin_data
+                .shared
+                .remove(&geometry.id)
+                .ok_or_else(|| Error::unimplemented("unsupported XT shared PCurve provenance"))?,
             source::CurveKind::Intersection { .. } => {
                 sections.insert(geometry.id, &geometry.kind);
-                crate::intersection::with_sweeps(source, geometry.id, &sweeps, &precision)?
+                crate::intersection::with_supports(
+                    source,
+                    geometry.id,
+                    &sweeps,
+                    Some(&mut fin_data.continued),
+                    &precision,
+                )?
             }
             _ => curve(geometry, &precision)?,
         };
@@ -599,9 +636,19 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
         if crate::procedural::construction_bound(source, geometry)? {
             continue;
         }
-        let carrier = if let Some(&(profile, direction)) = sweeps.get(&geometry.id) {
+        let carrier = if let Some(patch) = fin_data.continued.remove(&geometry.id) {
+            Surface::BSurface(patch)
+        } else if let Some(&(profile, direction)) = sweeps.get(&geometry.id) {
             let section = lookup(&curves, profile, "sweep section")?;
             Surface::Swept(Swept::new(section, direction, &precision)?)
+        } else if matches!(geometry.kind, source::SurfaceKind::Offset { .. }) {
+            if let Some(offset) = fin_data.offsets.remove(&geometry.id) {
+                offset
+            } else {
+                crate::procedural::offset(geometry, source, &sweeps, &precision)?
+            }
+        } else if let Some(blend) = fin_data.blends.remove(&geometry.id) {
+            blend
         } else if matches!(geometry.kind, source::SurfaceKind::BlendedEdge { .. }) {
             crate::procedural::blend(
                 geometry,
@@ -613,9 +660,7 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
             )?
         } else if matches!(
             geometry.kind,
-            source::SurfaceKind::Spun { .. }
-                | source::SurfaceKind::Offset { .. }
-                | source::SurfaceKind::Torus { .. }
+            source::SurfaceKind::Spun { .. } | source::SurfaceKind::Torus { .. }
         ) {
             crate::procedural::surface(geometry, source, &curves, raw.geom_mut(), &precision)?
         } else {
@@ -826,17 +871,22 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
             .filter_map(|id| fins.get(id).copied())
             .collect();
     }
-    if !trims.is_empty() {
+    let check_limits = |model: &Model| -> Result<()> {
+        if trims.is_empty() {
+            return Ok(());
+        }
         for edge in &source.edges {
             if let Some(limits) = edge.curve.and_then(|id| trims.get(&id)) {
                 limits.check(
-                    &model,
+                    model,
                     model.edge(lookup(&edges, edge.id, "trimmed edge")?)?,
                     &precision,
                 )?;
             }
         }
-    }
+        Ok(())
+    };
+    check_limits(&model)?;
     // Check the source's complete owner chains against the traversable target.
     // Inserting an entity into an arena is insufficient if it is then omitted
     // from the body graph used by the checker and public inquiry functions.
@@ -862,10 +912,42 @@ pub(crate) fn map_model(input: &Source, precision: Precision) -> Result<Decoded>
         .iter()
         .map(|body| lookup(&bodies, body.id, "body"))
         .collect::<Result<Vec<_>>>()?;
-    let reports = bodies
+    let mut reports = bodies
         .iter()
         .map(|&body| check_body(&model, body, &CheckOptions::default()))
         .collect::<Result<Vec<_>>>()?;
+    if source.schema_key == crate::automate::KEY && reports.iter().any(|r| !r.is_valid()) {
+        // Preserve computed intersection branches and their directed trims.
+        // Only independent, transmitted spatial carriers are eligible.
+        use source::CurveKind as K;
+        let mut spatial = HashSet::new();
+        for geometry in &source.curves {
+            if matches!(
+                geometry.kind,
+                K::Line { .. } | K::Circle { .. } | K::Ellipse { .. } | K::Nurbs(_)
+            ) {
+                spatial.insert(geometry.id);
+            }
+        }
+        for geometry in &source.curves {
+            if let K::Trimmed { basis_curve, .. } = geometry.kind
+                && spatial.contains(&basis_curve)
+            {
+                spatial.insert(geometry.id);
+            }
+        }
+        let eligible = source
+            .edges
+            .iter()
+            .filter(|e| e.curve.is_some_and(|id| spatial.contains(&id)))
+            .filter_map(|e| edges.get(&e.id).copied())
+            .collect();
+        if let Ok(updated) =
+            crate::reconcile::try_reconcile(&mut model, &bodies, &reports, &eligible, check_limits)
+        {
+            reports = updated;
+        }
+    }
     Ok(Decoded {
         model,
         bodies,

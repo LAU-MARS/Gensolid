@@ -13,11 +13,89 @@ use parasolid_core::brep::{
 use std::collections::BTreeMap;
 
 mod boundary;
+mod cliff;
 pub(crate) use boundary::{construction_bound, contact};
+
+// XT numbers the transverse boundaries opposite to the support
+// list. In increasing natural spine parameter, a forward spine runs
+// from support 1 to support 0. Reversing the spine swaps them. Use
+// the same order for surface normals and both contact curves.
+fn support_order(sense: Sense) -> Result<[usize; 2]> {
+    match sense {
+        Sense::Positive => Ok([1, 0]),
+        Sense::Negative => Ok([0, 1]),
+        Sense::Unknown => Err(Error::unimplemented("ambiguous XT blend orientation")),
+    }
+}
 
 /// XT Format Reference (April 2008), printed pp. 62–63. The spine supplies
 /// the first parameter. Its sense only orders the transverse contacts.
 pub(crate) fn blend(
+    geometry: &SurfaceGeometry,
+    source: &BrepModel,
+    curves: &BTreeMap<BrepId, CurveId>,
+    store: &GeomStore,
+    extra: &crate::automate::Sweeps,
+    p: &Precision,
+) -> Result<Surface> {
+    if let SurfaceKind::BlendedEdge {
+        spine_curve,
+        blend_type,
+        ..
+    } = geometry.kind
+        && (blend_type.as_str() == "cliff_edge"
+            || source
+                .curves
+                .iter()
+                .any(|c| c.id == spine_curve && matches!(c.kind, CurveKind::Intersection { .. })))
+    {
+        require_free_parameters(source, geometry.id)?;
+    }
+    let mut carrier = blend_for_traces(geometry, source, curves, store, extra, p)?;
+    // This path has no transmitted UV data. Preserve the regular
+    // interior chart for trace verification and add only genuine
+    // double-point terminations to the face.
+    if let SurfaceKind::BlendedEdge {
+        spine_curve,
+        supporting_surfaces,
+        ..
+    } = geometry.kind
+        && let Surface::RollingBall(ball) = &mut carrier
+        && let Some(CurveKind::Intersection {
+            start_points,
+            end_points,
+            ..
+        }) = source
+            .curves
+            .iter()
+            .find(|c| c.id == spine_curve)
+            .map(|c| &c.kind)
+        && (start_points.len() == 2 || end_points.len() == 2)
+        && supporting_surfaces.iter().any(|id| {
+            source
+                .surfaces
+                .iter()
+                .any(|s| s.id == *id && matches!(s.kind, SurfaceKind::Cylinder { .. }))
+        })
+        && supporting_surfaces.iter().any(|id| {
+            source
+                .surfaces
+                .iter()
+                .any(|s| s.id == *id && matches!(s.kind, SurfaceKind::Torus { .. }))
+        })
+    {
+        let tips = [start_points, end_points].map(|points| match points.as_slice() {
+            [q, _] => Some(Point3::new(q.x, q.y, q.z)),
+            _ => None,
+        });
+        **ball = ball.as_ref().clone().with_contact_limits(tips, p)?;
+    }
+    Ok(carrier)
+}
+
+/// Construct only the 3D carrier. The caller must certify the change of
+/// spine coordinates before associating any XT pcurve with this surface.
+pub(crate) fn blend_for_traces(
     geometry: &SurfaceGeometry,
     source: &BrepModel,
     curves: &BTreeMap<BrepId, CurveId>,
@@ -40,7 +118,7 @@ pub(crate) fn blend(
             "unsupported XT blend type or boundary data",
         ));
     };
-    if blend_type.as_str() != "rolling_ball"
+    if !matches!(blend_type.as_str(), "rolling_ball" | "cliff_edge")
         || thumb_weights
             .iter()
             .any(|w| w.to_bits() != 1.0f64.to_bits())
@@ -79,6 +157,9 @@ pub(crate) fn blend(
         .get(spine_curve)
         .ok_or_else(|| Error::unimplemented("unmapped XT blend spine"))?;
     let curve = store.curve(id)?;
+    if blend_type.as_str() == "cliff_edge" {
+        return cliff::resolve(geometry, source, curve, p);
+    }
     let support = |i: usize| -> Result<(Surface, f64)> {
         let s = source
             .surfaces
@@ -91,18 +172,53 @@ pub(crate) fn blend(
             .ok_or_else(|| Error::parse("missing XT support orientation"))?;
         Ok((crate::import::surface(s, p)?, ranges[i] * sign))
     };
-    let [(a, x), (b, y)] = match center.sense {
-        Sense::Positive => [support(0)?, support(1)?],
-        Sense::Negative => [support(1)?, support(0)?],
-        Sense::Unknown => return Err(Error::unimplemented("ambiguous XT blend orientation")),
-    };
+    let [first, second] = support_order(center.sense)?;
+    if let (CurveKind::Intersection { surfaces, .. }, Curve::OffsetSection(section)) =
+        (&center.kind, curve)
+        && limits.is_none()
+    {
+        let bad = || Error::unimplemented("inconsistent XT extrusion blend offsets");
+        let geometry = |id| source.surfaces.iter().find(|s| s.id == id).ok_or_else(bad);
+        let basis = match (&geometry(surfaces[0])?.kind, &geometry(surfaces[1])?.kind) {
+            (SurfaceKind::Offset { basis_surface, .. }, SurfaceKind::Plane { .. })
+            | (SurfaceKind::Plane { .. }, SurfaceKind::Offset { basis_surface, .. }) => {
+                *basis_surface
+            }
+            _ => return Err(bad()),
+        };
+        // The section came from this exact extrusion, not merely a
+        // coincident generator at one of the chart points.
+        let sweep = supporting_surfaces
+            .iter()
+            .position(|&id| id == basis)
+            .ok_or_else(bad)?;
+        let plane = 1 - sweep;
+        let (Surface::Plane(cut), shift) = support(plane)? else {
+            return Err(bad());
+        };
+        let offset = ranges[sweep] * geometry(basis)?.sense.multiplier().ok_or_else(bad)?;
+        let ball =
+            gensolid_geom::RollingBall::on_sweep(section, cut, shift, offset, second == plane, p)?;
+        return Ok(Surface::RollingBall(Box::new(ball)));
+    }
+    let [(a, x), (b, y)] = [support(first)?, support(second)?];
     let ball = match (&center.kind, curve) {
         (CurveKind::Ellipse { .. }, Curve::Ellipse(spine)) => {
             gensolid_geom::RollingBall::new(*spine, [&a, &b], [x, y], limits, p)?
         }
+        (CurveKind::Intersection { .. }, Curve::BCurve(spine))
+            if limits.is_none()
+                && matches!(
+                    (&a, &b),
+                    (Surface::Cone(_), Surface::Plane(_)) | (Surface::Plane(_), Surface::Cone(_))
+                ) =>
+        {
+            // The kernel verifies the entire rational arc against both
+            // signed offsets, including the positive nappe of the cone.
+            gensolid_geom::RollingBall::on_cone_plane(spine.clone(), [&a, &b], [x, y], p)?
+        }
         (CurveKind::Intersection { .. }, Curve::CylinderSection(section)) if limits.is_none() => {
             // The support intersection is reparameterized by the kernel.
-            require_free_parameters(source, geometry.id)?;
             let (Surface::Cylinder(c), Surface::Cylinder(d)) = (a, b) else {
                 return Err(Error::unimplemented(
                     "unsupported XT support pair for rolling ball",
@@ -118,7 +234,6 @@ pub(crate) fn blend(
             },
             Curve::TorusSection(_) | Curve::QuadricSection(_),
         ) if limits.is_none() => {
-            require_free_parameters(source, geometry.id)?;
             let q = chart_points
                 .first()
                 .ok_or_else(|| Error::parse("empty XT rolling ball spine"))?;
@@ -145,7 +260,24 @@ pub(crate) fn blend(
                     "XT spine references inconsistent offset supports",
                 ));
             }
-            gensolid_geom::RollingBall::on_torus([&a, &b], [x, y], curve.eval(parameter), p)?
+            let arc = if matches!(curve, Curve::QuadricSection(_)) {
+                let points = chart_points
+                    .iter()
+                    .map(|q| Point3::new(q.x, q.y, q.z))
+                    .collect::<Vec<_>>();
+                gensolid_geom::RollingBall::on_torus_arc([&a, &b], [x, y], &points, p).ok()
+            } else {
+                None
+            };
+            match arc {
+                Some(ball) => ball,
+                None => gensolid_geom::RollingBall::on_torus(
+                    [&a, &b],
+                    [x, y],
+                    curve.eval(parameter),
+                    p,
+                )?,
+            }
         }
         _ => return Err(Error::unimplemented("unsupported XT rolling-ball spine")),
     };
@@ -202,7 +334,12 @@ pub(crate) fn surface(
             {
                 return crate::import::surface(geometry, p);
             }
-            require_free_parameters(source, geometry.id)?;
+            // Keep longitude and meridian in the transmitted order when
+            // PCurves explicitly use them. A rational spun profile uses a
+            // different parameter even when its locus is the same circle.
+            if has_parameter_curves(source, geometry.id) {
+                return crate::import::surface(geometry, p);
+            }
             let origin = Point3::new(center.x, center.y, center.z);
             let frame = Frame::new(origin, unit(axis, p)?, unit(x_axis, p)?, p)?;
             torus_branch(frame, major_radius, minor_radius, store, p)
@@ -250,53 +387,120 @@ pub(crate) fn surface(
             let profile = store.curve(id)?;
             let lo = pole(&spin, profile, start, start_parameter, p)?;
             let hi = pole(&spin, profile, end, end_parameter, p)?;
-            if let Some(limited) = limit_profile(profile, lo, hi, p)? {
-                if matches!(profile, Curve::Circle(_) | Curve::Ellipse(_)) {
-                    require_free_parameters(source, geometry.id)?;
+            // A rational arc has the same locus but not the same angle
+            // parameter. Retain the angle whenever a PCurve uses the chart.
+            if let Curve::Line(line) = profile
+                && (lo.is_some() || hi.is_some())
+            {
+                // One pole selects one side of the line. Keep the original
+                // length parameter for all transmitted UV curves.
+                let (t, increasing) = match (lo, hi) {
+                    (Some(t), None) => (t, true),
+                    (None, Some(t)) => (t, false),
+                    _ => return Err(Error::unimplemented("line has two XT spin poles")),
+                };
+                let cross = line.direction().cross(axis);
+                if (Interval::point(cross.length()) - Interval::point(p.angular())).sign()
+                    != Some(Sign::Positive)
+                {
+                    return Err(Error::degenerate("axial XT spin line"));
                 }
+                let ray = gensolid_geom::Ray::new(*line, t, increasing)?;
+                spin.profile = store.add_curve(Curve::Ray(ray))?;
+            } else if let (Some(a), Some(b)) = (lo, hi)
+                && matches!(profile, Curve::Circle(_) | Curve::Ellipse(_))
+                && has_parameter_curves(source, geometry.id)
+            {
+                let ellipse = match profile {
+                    Curve::Circle(c) => {
+                        gensolid_geom::Ellipse::new(*c.frame(), c.radius(), c.radius(), p)?
+                    }
+                    Curve::Ellipse(e) => *e,
+                    _ => return Err(Error::internal("missing XT spin conic")),
+                };
+                let arc = gensolid_geom::ConicArc::new(ellipse, [a, b], p)?;
+                spin.profile = store.add_curve(Curve::ConicArc(arc))?;
+            } else if let Some(limited) = limit_profile(profile, lo, hi, p)? {
                 spin.profile = store.add_curve(Curve::BCurve(limited))?;
             }
             Ok(Surface::Spun(spin))
         }
-        SurfaceKind::Offset {
-            basis_surface,
-            offset,
-        } => {
-            let basis = source
-                .surfaces
-                .iter()
-                .find(|s| s.id == basis_surface)
-                .ok_or_else(|| Error::parse("missing XT offset basis"))?;
-            if geometry.id == basis_surface
-                || basis.sense != geometry.sense
-                || !offset.is_finite()
-                || offset.abs() <= p.linear()
-            {
-                return Err(Error::invalid_argument(
-                    "invalid XT offset reference, sense or distance",
-                ));
-            }
-            // The signed distance follows the oriented basis normal. The
-            // surface's own sense is applied to its faces by the importer.
-            let orientation = basis
-                .sense
-                .multiplier()
-                .ok_or_else(|| Error::unimplemented("unknown XT offset orientation"))?;
-            let carrier = crate::import::surface(basis, p)?;
-            parallel(&carrier, orientation * offset, p)
-        }
+        SurfaceKind::Offset { .. } => offset(geometry, source, &BTreeMap::new(), p),
         _ => Err(Error::unimplemented("unsupported XT procedural surface")),
     }
+}
+
+pub(crate) fn offset(
+    geometry: &SurfaceGeometry,
+    source: &BrepModel,
+    sweeps: &BTreeMap<BrepId, (BrepId, Vec3)>,
+    p: &Precision,
+) -> Result<Surface> {
+    let SurfaceKind::Offset {
+        basis_surface,
+        offset,
+    } = geometry.kind
+    else {
+        return Err(Error::parse("expected XT offset surface"));
+    };
+    let basis = source
+        .surfaces
+        .iter()
+        .find(|s| s.id == basis_surface)
+        .ok_or_else(|| Error::parse("missing XT offset basis"))?;
+    if geometry.id == basis_surface
+        || basis.sense != geometry.sense
+        || !offset.is_finite()
+        || offset.abs() <= p.linear()
+    {
+        return Err(Error::invalid_argument(
+            "invalid XT offset reference, sense or distance",
+        ));
+    }
+    // The signed distance follows the oriented basis normal. The
+    // surface's own sense is applied to its faces by the importer.
+    let orientation = basis
+        .sense
+        .multiplier()
+        .ok_or_else(|| Error::unimplemented("unknown XT offset orientation"))?;
+    let d = orientation * offset;
+    if let Some(&(id, direction)) = sweeps.get(&basis_surface) {
+        let c = source
+            .curves
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| Error::parse("missing XT offset profile"))?;
+        let Curve::BCurve(profile) = crate::import::curve(c, p)? else {
+            return Err(Error::unimplemented("unsupported XT offset profile"));
+        };
+        let s = gensolid_geom::NormalOffset::swept(profile, direction, d, p)?;
+        return Ok(Surface::Offset(Box::new(s)));
+    }
+    let carrier = crate::import::surface(basis, p)?;
+    match parallel(&carrier, d, p) {
+        Err(_) if matches!(carrier, Surface::BSurface(_)) => {
+            let Surface::BSurface(s) = carrier else {
+                return Err(Error::internal("invalid XT offset basis"));
+            };
+            Ok(Surface::Offset(Box::new(gensolid_geom::NormalOffset::new(
+                s, d, p,
+            )?)))
+        }
+        other => other,
+    }
+}
+
+fn has_parameter_curves(source: &BrepModel, id: BrepId) -> bool {
+    source
+        .curves
+        .iter()
+        .any(|c| matches!(c.kind,CurveKind::SurfaceParametric{surface,..} if surface==id))
 }
 
 // These exact constructions change the parameterization. Never associate
 // input UV curves with the new chart without an exact coordinate change.
 fn require_free_parameters(source: &BrepModel, id: BrepId) -> Result<()> {
-    if source
-        .curves
-        .iter()
-        .any(|c| matches!(c.kind,CurveKind::SurfaceParametric {surface,..} if surface == id))
-    {
+    if has_parameter_curves(source, id) {
         return Err(Error::unimplemented(
             "XT pcurve needs the original surface parameters",
         ));
@@ -345,7 +549,7 @@ fn pole(
 /// Store the generating arc, not the full conic swept twice across a pole.
 /// The positive rational arc parametrization preserves the locus, limits
 /// and increasing direction. The original XT curve is retained separately.
-fn limit_profile(
+pub(crate) fn limit_profile(
     curve: &Curve,
     lo: Option<f64>,
     hi: Option<f64>,
@@ -501,6 +705,38 @@ mod tests {
     use gensolid_geom::Ellipse;
     use proptest::prelude::*;
     use std::f64::consts::{FRAC_PI_2, PI};
+
+    #[test]
+    fn rolling_ball_contact_order_preserves_the_xt_surface_normal() -> Result<()> {
+        let p = Precision::DEFAULT;
+        let plane = Surface::Plane(Plane::new(Frame::WORLD));
+        let cylinder = Surface::Cylinder(Cylinder::new(Frame::WORLD, 3., &p)?);
+        let center = Frame::new(Point3::new(0., 0., 1.), Vec3::Z, Vec3::X, &p)?;
+        let spine = Ellipse::new(center, 4., 4., &p)?;
+        let supports = [&plane, &cylinder];
+        for (sense, sign) in [(Sense::Positive, -1.), (Sense::Negative, 1.)] {
+            let [first, second] = support_order(sense)?;
+            let ball = gensolid_geom::RollingBall::new(
+                spine,
+                [supports[first], supports[second]],
+                [1., 1.],
+                None,
+                &p,
+            )?;
+            let mid = ball.eval(0., 0.5);
+            let n = mid
+                .normal(&p)
+                .ok_or_else(|| Error::degenerate("missing blend normal"))?;
+            assert!(n.dot(Vec3::X) * sign > 0.);
+            assert!(n.dot(Vec3::Z) * sign > 0.);
+            let start = ball.eval(0., 0.).point;
+            let mut store = GeomStore::new();
+            let sid = store.add_surface(supports[first].clone())?;
+            assert!(store.distance_to_surface(sid, start, &p)? < p.solver());
+        }
+        assert!(support_order(Sense::Unknown).is_err());
+        Ok(())
+    }
 
     fn branch_checks(frame: Frame, major: f64, minor: f64) -> Result<bool> {
         let p = &Precision::DEFAULT;

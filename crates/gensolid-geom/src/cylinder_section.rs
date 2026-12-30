@@ -8,6 +8,8 @@ use gensolid_core::{Error, Precision, Result};
 use gensolid_math::{Interval, Point3, Sign, Vec3};
 use std::f64::consts::TAU;
 
+mod bounds;
+
 #[derive(Clone, Debug, PartialEq)]
 enum Branch {
     // Each generator of the smaller cylinder meets the larger one twice.

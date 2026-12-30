@@ -118,6 +118,27 @@ pub(crate) fn carrier(
             basis.clone()
         }
         Curve::BCurve(c) if lo >= range.lo && hi <= range.hi => Curve::BCurve(c.trim([lo, hi])?),
+        // A finite XT trim may request the continuation of an end span.
+        // Require a real overlap and both spatial witnesses below. Never
+        // extrapolate an unrelated interval or a periodic chart.
+        Curve::BCurve(c)
+            if !range.periodic
+                && (Interval::point(hi.min(range.hi)) - Interval::point(lo.max(range.lo)))
+                    .sign()
+                    == Some(Sign::Positive) =>
+        {
+            let mut span = c.clone();
+            if lo < range.lo {
+                span = span.continued(lo)?;
+            }
+            if hi > range.hi {
+                span = span.continued(hi)?;
+            }
+            Curve::BCurve(span.trim([lo, hi])?)
+        }
+        Curve::SurfaceTrace(c) if lo >= range.lo && hi <= range.hi => {
+            Curve::SurfaceTrace(Box::new(c.trim([lo, hi])?))
+        }
         _ => {
             return Err(Error::unimplemented(
                 "XT trim has no supported single carrier interval",
@@ -144,6 +165,9 @@ fn is_section(c: &Curve) -> bool {
         Curve::CylinderSection(_)
             | Curve::TorusSection(_)
             | Curve::QuadricSection(_)
+            | Curve::BlendSection(_)
+            | Curve::BlendContact(_)
+            | Curve::OffsetSection(_)
             | Curve::PatchSection(_)
     )
 }
@@ -173,10 +197,19 @@ fn check_section(
             Curve::CylinderSection(c) => c.parameter(point),
             Curve::TorusSection(c) => c.parameter(point),
             Curve::QuadricSection(c) => c.parameter(point),
-            Curve::PatchSection(_) => store.project_to_curve(id, point, p)?.param,
+            // The contact orientation was selected with all XT witnesses.
+            // Its native parameter is that of the supporting spine.
+            Curve::BlendContact(c) => c.parameter(point),
+            Curve::PatchSection(_) | Curve::BlendSection(_) | Curve::OffsetSection(_) => {
+                store.project_to_curve(id, point, p)?.param
+            }
             _ => return Err(ambiguous()),
         };
-        if store.eval_curve(id, t)?.point.distance(point) > p.linear() {
+        if !t.is_finite() {
+            return Err(ambiguous());
+        }
+        let witness = store.eval_curve(id, t)?.point;
+        if !witness.is_finite() || witness.distance(point) > p.linear() {
             return Err(ambiguous());
         }
         Ok(t)
@@ -192,14 +225,23 @@ fn check_section(
         Ok(period.map_or(d, |turn| d.rem_euclid(turn)))
     };
     let delta = chart[0] - chart[1];
-    let length = if [delta.x, delta.y, delta.z]
+    if [delta.x, delta.y, delta.z]
         .into_iter()
         .all(|v| Interval::point(v).sign() == Some(Sign::Zero))
     {
-        period.ok_or_else(ambiguous)?
-    } else {
-        offset(chart[1])?
-    };
+        // A complete, oriented periodic chart has no forbidden cut. Its
+        // positive subarc may go through the first witness, including a
+        // long arc. Keep the directed start; sorting picks the complement.
+        let turn = period.ok_or_else(ambiguous)?;
+        let travel = (parameter(ends[1])? - parameter(ends[0])?).rem_euclid(turn);
+        if Interval::point(travel).sign() != Some(Sign::Positive)
+            || (Interval::point(turn) - Interval::point(travel)).sign() != Some(Sign::Positive)
+        {
+            return Err(ambiguous());
+        }
+        return Ok(());
+    }
+    let length = offset(chart[1])?;
     let mut lo = offset(ends[0])?;
     let mut hi = offset(ends[1])?;
     // Independently rounded XT limits may straddle the periodic cut.
@@ -224,6 +266,65 @@ fn check_section(
 mod tests {
     use super::*;
     use gensolid_topo::Vertex;
+
+    #[test]
+    fn a_reversed_contact_trim_is_limited_by_the_directed_chart() -> Result<()> {
+        use gensolid_geom::{Cylinder, CylinderSection, RollingBall};
+        use gensolid_math::{Frame, Vec3};
+        let p = Precision::DEFAULT;
+        let other = Frame::from_axis(Point3::ORIGIN, Vec3::Y, &p)?;
+        let path = CylinderSection::new(
+            Cylinder::new(Frame::WORLD, 3., &p)?,
+            Cylinder::new(other, 5., &p)?,
+            Point3::new(3., 0., 4.),
+            false,
+            &p,
+        )?;
+        let ball = RollingBall::on_cylinders(
+            &path,
+            [
+                Cylinder::new(Frame::WORLD, 2., &p)?,
+                Cylinder::new(other, 6., &p)?,
+            ],
+            [1., -1.],
+            &p,
+        )?;
+        let mut store = GeomStore::new();
+        let contact = ball.contact(true)?.reversed();
+        let id = store.add_curve(Curve::BlendContact(Box::new(contact)))?;
+        let pt = |u| ball.eval(u, 1.).point;
+        let chart = [pt(2.), pt(0.1)];
+        check_section(&store, id, chart, [pt(1.7), pt(0.3)], &p)?;
+        for ends in [
+            [pt(0.3), pt(1.7)],
+            [pt(2.1), pt(0.3)],
+            [pt(1.7), pt(0.3) + Vec3::Z],
+        ] {
+            assert!(check_section(&store, id, chart, ends, &p).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_chart_admits_the_positive_long_arc_but_not_a_zero_span() -> Result<()> {
+        use gensolid_geom::{Cylinder, QuadricSection, Sphere, Surface};
+        use gensolid_math::Frame;
+        let p = Precision::DEFAULT;
+        let c = Cylinder::new(Frame::WORLD, 1., &p)?;
+        // Avoid the coaxial case, which is an ordinary circle.
+        let f = Frame::from_axis(Point3::new(0.25, 0., 0.), gensolid_math::Vec3::Z, &p)?;
+        let s = Surface::Sphere(Sphere::new(f, 2., &p)?);
+        let q = Point3::new(1., 0., (4_f64 - 0.75 * 0.75).sqrt());
+        let section = QuadricSection::new(c, &s, q, false, &p)?;
+        let mut store = GeomStore::new();
+        let id = store.add_curve(Curve::QuadricSection(Box::new(section)))?;
+        let pt = |t| store.eval_curve(id, t).map(|q| q.point);
+        let ends = [pt(1.75)?, pt(1.5)?];
+        check_section(&store, id, [pt(0.)?; 2], ends, &p)?;
+        assert!(check_section(&store, id, [pt(0.)?, pt(2.)?], ends, &p).is_err());
+        assert!(check_section(&store, id, [pt(0.)?; 2], [ends[0]; 2], &p).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_periodic_section_subarc_may_cross_the_kernel_seam_but_not_its_chart_limits() -> Result<()>

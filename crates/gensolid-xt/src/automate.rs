@@ -157,6 +157,41 @@ fn extra_definitions() -> [TypeDefinition; 5] {
     ]
 }
 
+/// The AutoMate B limit on an INTERSECTION carries a single boundary
+/// position. The source mapper consumes the type only to determine the
+/// number of points and stores their values with the original node ID.
+/// Adapt this one layout to its one-position decoder. Blend terminators
+/// and two-position singular limits have independent semantics.
+pub(crate) fn prepare_boundary_points(nodes: &mut [RawNode]) {
+    let mut limits = std::collections::BTreeSet::new();
+    for node in nodes.iter().filter(|n| n.node_type == 38) {
+        for field in &node.fields {
+            if matches!(field.definition.name.as_str(), "start" | "end")
+                && let [FieldValue::PointerIndex(index)] = field.values.as_slice()
+            {
+                limits.insert(*index);
+            }
+        }
+    }
+    for node in nodes
+        .iter_mut()
+        .filter(|n| n.node_type == 41 && limits.contains(&n.index))
+    {
+        let point = node.fields.iter().find(|f| f.definition.name == "hvec");
+        if let Some([FieldValue::IntersectionPoint([Some(x), Some(y), Some(z)])]) =
+            point.map(|f| f.values.as_slice())
+            && x.is_finite()
+            && y.is_finite()
+            && z.is_finite()
+            && let Some(kind) = node.fields.iter_mut().find(|f| f.definition.name == "type")
+            && let [FieldValue::Character(code)] = kind.values.as_mut_slice()
+            && *code == b'B'
+        {
+            *code = b'L';
+        }
+    }
+}
+
 pub(crate) fn audit_descriptors(nodes: &[RawNode]) -> Result<()> {
     let mut forms = BTreeMap::new();
     for n in nodes {
@@ -221,12 +256,29 @@ pub(crate) fn audit_descriptors(nodes: &[RawNode]) -> Result<()> {
 pub(crate) struct Sweeps {
     profiles: BTreeMap<u32, (u32, Vec3)>,
     terminations: BTreeMap<u32, Point3>,
+    charts: BTreeMap<u32, (f64, f64)>,
 }
 
 impl Sweeps {
     pub(crate) fn read(nodes: &[RawNode]) -> Result<Self> {
         let mut sweeps = Self::default();
         if nodes.iter().any(|n| n.node_type == 56) {
+            // The B-rep mapper keeps the ordered chart points but drops
+            // the origin and multiplier of the first chord coordinate.
+            for chart in nodes.iter().filter(|n| n.node_type == 40) {
+                let scalar = |name| {
+                    chart.fields.iter().find_map(|f| match f.values.as_slice() {
+                        [FieldValue::Double(value)] if f.definition.name == name => *value,
+                        _ => None,
+                    })
+                };
+                if let (Some(origin), Some(scale)) =
+                    (scalar("base_parameter"), scalar("base_scale"))
+                    && sweeps.charts.insert(chart.index, (origin, scale)).is_some()
+                {
+                    return Err(Error::parse("duplicate XT spine chart"));
+                }
+            }
             for n in nodes.iter().filter(|n| n.node_type == 41) {
                 let field = |name| {
                     n.fields
@@ -271,6 +323,13 @@ impl Sweeps {
             }
         }
         Ok(sweeps)
+    }
+
+    pub(crate) fn chart(&self, id: u32) -> Result<(f64, f64)> {
+        self.charts
+            .get(&id)
+            .copied()
+            .ok_or_else(|| Error::unimplemented("missing XT spine chart coordinate"))
     }
 
     pub(crate) fn termination(&self, id: u32) -> Result<Point3> {

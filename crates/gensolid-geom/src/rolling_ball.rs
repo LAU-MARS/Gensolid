@@ -90,11 +90,25 @@ impl Contact {
     }
 }
 
+mod chart;
+mod cliff;
 mod intersection;
+mod limits;
+mod projection;
+mod section;
+mod swept;
+mod trace;
 use intersection::{Path, Radial, Support};
+pub use section::BlendSection;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Spine {
+    Swept {
+        curve: Box<crate::OffsetSection>,
+        plane_second: bool,
+        plane_offset: f64,
+    },
+    Charted(Box<chart::Chart>),
     Elliptic {
         curve: Ellipse,
         contacts: [Contact; 2],
@@ -109,27 +123,66 @@ enum Spine {
 /// support normal back to the ball centre recovers the spine parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlendContact {
-    spine: Path,
-    support: Radial,
+    locus: ContactLocus,
     direction: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum ContactLocus {
+    Radial(Box<Path>, Box<Radial>),
+    Swept(Box<crate::OffsetSection>, bool, f64),
+}
+
 impl BlendContact {
+    /// The contact and its spine share a parameter domain.
+    pub fn range(&self) -> ParamRange {
+        let spine = match &self.locus {
+            ContactLocus::Swept(c, ..) => return c.range(),
+            ContactLocus::Radial(c, _) => c.as_ref(),
+        };
+        match spine {
+            Path::Conic(c) => c.range(),
+            Path::Cross(c) => c.range(),
+            Path::Patch(c, _) => c.range(),
+            _ => ParamRange::FULL_TURN,
+        }
+    }
+    fn oriented(&self, t: f64) -> f64 {
+        let r = self.range();
+        if self.direction.is_sign_positive() {
+            t
+        } else if r.periodic {
+            -t
+        } else {
+            r.lo + (r.hi - t)
+        }
+    }
     /// Invert the contact map for a point known to lie on this locus.
     pub fn parameter(&self, q: Point3) -> f64 {
-        let center = self.support.lift(q);
-        (self.direction * self.spine.parameter(center)).rem_euclid(TAU)
+        let t = match &self.locus {
+            ContactLocus::Swept(c, plane, offset) => c.contact_parameter(q, *plane, *offset),
+            ContactLocus::Radial(c, support) => c.parameter(support.lift(q)),
+        };
+        self.range().normalize(self.oriented(t))
     }
-    /// Reverse parameter direction while retaining the periodic cut.
+    /// Reverse parameter direction without changing the parameter range.
     pub fn reversed(mut self) -> Self {
         self.direction = -self.direction;
         self
     }
     /// Point and tangent on the support.
     pub fn eval(&self, t: f64) -> CurveDerivs {
-        let c = self.spine.eval(self.direction * t);
-        let (q, dq) = self.support.eval(c);
-        let radius = self.support.offset.abs();
+        let (spine, support) = match &self.locus {
+            ContactLocus::Swept(c, plane, offset) => {
+                let mut d = c.contact(self.oriented(t), *plane, *offset);
+                d.d1 = d.d1 * self.direction;
+                return d;
+            }
+            ContactLocus::Radial(c, support) => (c, support),
+        };
+        let c = spine.eval(self.oriented(t));
+        let (q, dq) = support.eval(c);
+        let radius = support.offset.abs();
         CurveDerivs {
             point: c.point + q * radius,
             d1: (c.d1 + dq * radius) * self.direction,
@@ -225,7 +278,7 @@ impl RollingBall {
         })
     }
 
-    /// Use one certified periodic intersection of the two offset
+    /// Use a certified component of the intersection of the two offset
     /// cylinders. The ball radius must agree with both offsets.
     pub fn on_cylinders(
         curve: &CylinderSection,
@@ -234,8 +287,7 @@ impl RollingBall {
         p: &Precision,
     ) -> Result<Self> {
         let radius = offsets[0].abs();
-        if !curve.range().periodic
-            || !radius.is_finite()
+        if !radius.is_finite()
             || radius <= p.linear()
             || radius.to_bits() != offsets[1].abs().to_bits()
         {
@@ -253,30 +305,84 @@ impl RollingBall {
                 "rolling-ball spine is not the intersection of the two offset cylinders",
             ));
         }
+        let range = curve.range();
+        if !range.periodic {
+            // A terminated section touches the singular generator only at
+            // 0 and TAU. Its large-cylinder transverse coordinate is
+            // 2 sin(u/2) sqrt(r (R-r sin²(u/2))). On the open arc it is
+            // nonzero since R>r. Parallel normals require this coordinate
+            // to vanish: the two cylinder axes are not parallel.
+            // Stay strictly away from either tip. On [0, TAU],
+            // sin(u/2) >= min(u, TAU-u)/PI. Project the large
+            // cylinder's radial unit vector onto the small axis to
+            // bound the sine of the angle between the normals.
+            let i = Interval::point;
+            let positive = |x: Interval| x.sign() == Some(Sign::Positive);
+            let left = i(range.lo);
+            let right = i(TAU.next_down()) - i(range.hi);
+            if !positive(left) || !positive(right) {
+                return Err(unsupported());
+            }
+            let sine = i(left.lo().min(right.lo()));
+            let (r, big) = (i(a.radius()), i(b.radius()));
+            let cross = a.frame().z().cross(b.frame().z());
+            let skew = i(cross.x).sqr() + i(cross.y).sqr() + i(cross.z).sqr();
+            let bound = i(4.) * r * (big - r) * sine.sqr() * skew;
+            // Also reserve the signed offset matching residuals.
+            let guard = i(p.angular()) + i(p.linear() / a.radius()) + i(p.linear() / b.radius());
+            if !positive(bound - (i(PI.next_up()) * big * guard).sqr()) {
+                return Err(unsupported());
+            }
+        }
+
         Ok(Self {
             spine: Spine::Crossing {
                 curve: Box::new(Path::Cross(curve.clone())),
                 contacts,
             },
             radius,
-            range: ParamRange::FULL_TURN,
+            range,
         })
     }
 
     /// Extract the tangency line at a transverse endpoint.
     pub fn contact(&self, second: bool) -> Result<BlendContact> {
+        if let Spine::Swept {
+            curve,
+            plane_second,
+            plane_offset,
+        } = &self.spine
+        {
+            return Ok(BlendContact {
+                locus: ContactLocus::Swept(curve.clone(), *plane_second == second, *plane_offset),
+                direction: 1.,
+            });
+        }
         let Spine::Crossing { curve, contacts } = &self.spine else {
             return Err(unsupported());
         };
+        // A sharp guide has no outward normal to invert from its
+        // contact alone. Its own line or circle supplies that edge.
+        if matches!(
+            contacts[usize::from(second)].support,
+            Support::Line(_) | Support::Circle(_)
+        ) {
+            return Err(unsupported());
+        }
         Ok(BlendContact {
-            spine: (**curve).clone(),
-            support: contacts[usize::from(second)].clone(),
+            locus: ContactLocus::Radial(
+                curve.clone(),
+                Box::new(contacts[usize::from(second)].clone()),
+            ),
             direction: 1.,
         })
     }
 
     /// Longitudinal domain and normalized cross-section interval.
     pub fn ranges(&self) -> (ParamRange, ParamRange) {
+        if let Spine::Charted(chart) = &self.spine {
+            return (self.range, chart.transverse);
+        }
         (self.range, ParamRange::bounded(0., 1.))
     }
 
@@ -284,6 +390,12 @@ impl RollingBall {
     pub fn eval(&self, u: f64, v: f64) -> SurfaceDerivs {
         let u = self.range.normalize(u);
         let (center, tangent, dt, (x, dx), (end, de)) = match &self.spine {
+            Spine::Swept {
+                curve,
+                plane_second,
+                plane_offset,
+            } => return swept::eval(curve, *plane_second, *plane_offset, u, v),
+            Spine::Charted(chart) => return chart.eval(u, v),
             Spine::Elliptic { curve, contacts } => {
                 let c = curve.eval(u);
                 let speed = c.d1.length();
@@ -298,6 +410,18 @@ impl RollingBall {
                 let c = curve.eval(u);
                 let (a, da) = contacts[0].eval(c);
                 let (b, db) = contacts[1].eval(c);
+                if let Path::ClosedTube(_, tips) = curve.as_ref()
+                    && tips.iter().flatten().any(|t| t.to_bits() == u.to_bits())
+                {
+                    // When both radius directions coincide, the arc
+                    // collapses to a point. Its first variation is the
+                    // linear interpolation of the two contact variations.
+                    return SurfaceDerivs {
+                        point: c.point + a * self.radius,
+                        du: c.d1 + (da * (1. - v) + db * v) * self.radius,
+                        dv: Vec3::ZERO,
+                    };
+                }
                 let n = a.cross(b);
                 let dn = da.cross(b) + a.cross(db);
                 let tangent = n / n.length();
@@ -324,6 +448,10 @@ impl RollingBall {
     /// Bounded numerical projection including both contacts and the ends.
     pub fn project(&self, point: Point3, p: &Precision) -> Result<SurfaceProjection> {
         let (u, v) = self.ranges();
-        project::closest_on_patch(|u, v| self.eval(u, v), u, v, point, p)
+        let nearest = project::closest_on_patch(|u, v| self.eval(u, v), u, v, point, p);
+        if nearest.as_ref().is_ok_and(|q| q.distance <= p.solver()) {
+            return nearest;
+        }
+        self.section_projection(point, p).map_or(nearest, Ok)
     }
 }

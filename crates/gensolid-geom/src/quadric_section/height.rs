@@ -39,8 +39,8 @@ impl Wave {
     }
 }
 
-/// For a ring torus, factor (outer-rho)(rho-inner) as the product of
-/// the corresponding differences of squares divided by these two sums.
+/// For a ring torus, both radial limits are positive. For a spindle,
+/// only the outer one is a possible turn on the selected sheet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Denominator {
     pub d: f64,
@@ -51,6 +51,13 @@ impl Denominator {
     fn eval(self, r: f64, s: f64, c: f64) -> (f64, f64) {
         let rho = (self.d + r * c).hypot(r * s);
         let dr = -self.d * r * s / rho;
+        if !positive(I::point(self.inner)) {
+            let gap = rho - self.inner;
+            return (
+                (rho + self.outer) / gap,
+                -dr * (self.outer + self.inner) / (gap * gap),
+            );
+        }
         (
             (rho + self.outer) * (rho + self.inner),
             dr * (2. * rho + self.inner + self.outer),
@@ -59,7 +66,7 @@ impl Denominator {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Domain {
+pub(super) enum Domain {
     Full(f64),
     Oval {
         lo: f64,
@@ -77,6 +84,89 @@ pub(super) struct Product {
 }
 
 impl Product {
+    pub(super) fn height_law(self) -> ([Wave; 2], Option<Denominator>, Domain) {
+        (self.factors, self.denominator, self.domain)
+    }
+
+    // For signed meridian centre R and radius m, put L=R-m, H=R+m.
+    // The selected sheet satisfies rho>0 and z²=(H-rho)(rho-L).
+    // Here L<=0, so squaring the inner limit could create a spurious
+    // turn at -L. Rationalize only H-rho and keep rho-L positive.
+    pub(super) fn spindle(
+        d: f64,
+        r: f64,
+        major: f64,
+        minor: f64,
+        seed: Vec3,
+        p: &Precision,
+    ) -> Result<Self> {
+        let i = I::point;
+        let gap = i(d) - i(r);
+        let a = if positive(gap) { gap } else { -gap };
+        let b = i(d) + i(r);
+        let lo = i(major) - i(minor);
+        let hi = i(major) + i(minor);
+        let guard = i(p.linear());
+        // rho spans [a,b]. Exclude poles, disjoint supports, and the
+        // two grazing cases where H is an extremum of rho.
+        if !positive(a - guard) || !positive(hi - a - guard) {
+            return Err(bad());
+        }
+        // m² |n_c × n_s|² = z² + (rho-R)² (d sin u / rho)².
+        // On complete height branches z alone separates the normals.
+        // For an oval split at k=(a+H)/2>R. Above k use the radial
+        // term with (2dr sin u)²=(b²-rho²)(rho²-a²).
+        let threshold = (i(minor) * i(p.angular())).sqr();
+        let outer = major + minor;
+        let domain = if positive(hi - b - guard) {
+            if !positive((hi - b) * (a - lo) - threshold) {
+                return Err(bad());
+            }
+            Domain::Full(signed(seed.z, p.linear())?)
+        } else {
+            let k = (a + hi) * i(0.5);
+            if !positive(b - hi - guard)
+                || !positive((hi - k) * (a - lo) - threshold)
+                || !positive(
+                    (k - i(major)).sqr() * (b.sqr() - hi.sqr()) * (k.sqr() - a.sqr())
+                        - threshold * (i(2.) * i(r) * hi).sqr(),
+                )
+            {
+                return Err(bad());
+            }
+            // acos of the expanded wave loses the small angular width
+            // when the cylinder radius dwarfs the spindle. Solve for
+            // tan(half/2) using the two factored squared radial gaps.
+            let near = (d - r).abs();
+            let far = d + r;
+            let half = 2.
+                * ((outer - near) * (outer + near))
+                    .sqrt()
+                    .atan2(((far - outer) * (far + outer)).sqrt());
+            let angle = seed.y.abs().atan2(-seed.x);
+            if !positive(i(half) - i(angle) - i(p.angular())) {
+                return Err(bad());
+            }
+            Domain::Oval {
+                lo: PI - half,
+                hi: PI + half,
+                first: 0,
+                last: 0,
+            }
+        };
+        let denominator = Denominator {
+            d,
+            inner: major - minor,
+            outer,
+        };
+        let wave = Wave((outer - d) * (outer + d) - r * r, -2. * d * r, 0.);
+        Ok(Self {
+            factors: [wave, Wave(1., 0., 0.)],
+            denominator: Some(denominator),
+            domain,
+        })
+    }
+
     pub fn new(
         factors: [Wave; 2],
         denominator: Option<Denominator>,
@@ -151,6 +241,17 @@ impl Product {
             }
         };
         let (s, c) = u.sin_cos();
+        if let Domain::Full(side) = self.domain
+            && let Some(d) = self.denominator
+            && !positive(I::point(d.inner))
+        {
+            // No turns to cancel. Use the unsquared meridian equation
+            // directly when the gap to the outer radius is small.
+            let rho = (d.d + r * c).hypot(r * s);
+            let h = side * ((d.outer - rho) * (rho - d.inner)).sqrt();
+            let dr = -d.d * r * s / rho;
+            return (u, du, h, (0.5 * (d.outer + d.inner) - rho) * dr / h);
+        }
         let [(x, dx), (y, dy)] = self.factors.map(|f| f.value(s, c));
         let (w, dw) = self.denominator.map_or((1., 0.), |d| d.eval(r, s, c));
         let (h, dh) = match self.domain {

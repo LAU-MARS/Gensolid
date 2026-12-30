@@ -6,7 +6,7 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use gensolid_core::{Error, Precision, Result};
-use gensolid_math::{Frame, Point3, Vec3};
+use gensolid_math::{Frame, Interval, Point3, Sign, Vec3};
 
 use crate::nurbs::BSurface;
 use crate::param::ParamRange;
@@ -335,6 +335,76 @@ impl Spun {
     }
 }
 
+/// The nonnegative-radius sheet of a horn or spindle torus. A negative
+/// meridian centre selects the lemon sheet. U is longitude and V is the
+/// signed meridian angle between the two axial poles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spindle {
+    pub(crate) meridian: Torus,
+    cap: f64,
+}
+
+impl Spindle {
+    /// Revolve the part of a circle with signed radius R + r cos(v) >= 0.
+    pub fn new(frame: Frame, major: f64, minor: f64, p: &Precision) -> Result<Self> {
+        check_radius(minor, p, "spindle minor radius")?;
+        if !major.is_finite()
+            || !matches!(
+                Interval::point(major).sign(),
+                Some(Sign::Positive | Sign::Negative)
+            )
+            || (!major.total_cmp(&minor).is_eq()
+                && (Interval::point(minor) - Interval::point(major)).sign() != Some(Sign::Positive))
+            || (Interval::point(major) + Interval::point(minor)
+                - Interval::point(p.degenerate_length()))
+            .sign()
+                != Some(Sign::Positive)
+        {
+            return Err(Error::invalid_argument("invalid spindle meridian"));
+        }
+        Ok(Self {
+            meridian: Torus {
+                frame,
+                major,
+                minor,
+            },
+            cap: (-major / minor).acos(),
+        })
+    }
+
+    /// Frame of revolution.
+    pub const fn frame(&self) -> &Frame {
+        self.meridian.frame()
+    }
+
+    /// Signed meridian centre and circle radius.
+    pub const fn radii(&self) -> (f64, f64) {
+        self.meridian.radii()
+    }
+
+    /// Parameter limits of the selected sheet.
+    pub fn meridian_range(&self) -> ParamRange {
+        ParamRange::bounded(-self.cap, self.cap)
+    }
+
+    /// Evaluate the selected patch at longitude and meridian angle.
+    pub fn eval(&self, u: f64, v: f64) -> SurfaceDerivs {
+        self.meridian.eval(u, self.meridian_range().normalize(v))
+    }
+
+    fn closest(&self, point: Point3) -> (f64, f64) {
+        // The nearest circle on the surface shares the query longitude.
+        // In this half-plane the nearest point is either the radial
+        // projection onto the meridian circle or its nearer endpoint.
+        let v = self.frame().to_local(point);
+        let angle = v.z.atan2(v.x.hypot(v.y) - self.meridian.major);
+        (
+            v.y.atan2(v.x).rem_euclid(TAU),
+            self.meridian_range().normalize(angle),
+        )
+    }
+}
+
 /// Every surface class of the kernel.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -349,6 +419,8 @@ pub enum Surface {
     Sphere(Sphere),
     /// Ring torus.
     Torus(Torus),
+    /// Bounded apple, lemon or horn sheet with the original angular coordinates.
+    Spindle(Spindle),
     /// NURBS surface.
     BSurface(BSurface),
     /// Linear extrusion of a curve.
@@ -357,6 +429,8 @@ pub enum Surface {
     Spun(Spun),
     /// Constant-radius rolling-ball blend along an elliptic spine.
     RollingBall(Box<crate::RollingBall>),
+    /// A regular constant-distance offset in the original spline chart.
+    Offset(Box<crate::NormalOffset>),
 }
 
 impl Surface {
@@ -396,6 +470,7 @@ impl Surface {
                     local.z.atan2(local.x.hypot(local.y)),
                 ))
             }
+            Self::Spindle(s) => Some(s.closest(p)),
             Self::Torus(s) => {
                 let local = s.frame.to_local(p);
                 Some((
@@ -406,7 +481,11 @@ impl Surface {
                         .rem_euclid(TAU),
                 ))
             }
-            Self::BSurface(_) | Self::Swept(_) | Self::Spun(_) | Self::RollingBall(_) => None,
+            Self::BSurface(_)
+            | Self::Swept(_)
+            | Self::Spun(_)
+            | Self::RollingBall(_)
+            | Self::Offset(_) => None,
         }
     }
 
@@ -418,7 +497,15 @@ impl Surface {
             Self::Cone(s) => Some(s.distance(p)),
             Self::Sphere(s) => Some(s.distance(p)),
             Self::Torus(s) => Some(s.distance(p)),
-            Self::BSurface(_) | Self::Swept(_) | Self::Spun(_) | Self::RollingBall(_) => None,
+            Self::Spindle(s) => {
+                let (u, v) = s.closest(p);
+                Some(s.eval(u, v).point.distance(p))
+            }
+            Self::BSurface(_)
+            | Self::Swept(_)
+            | Self::Spun(_)
+            | Self::RollingBall(_)
+            | Self::Offset(_) => None,
         }
     }
 
@@ -431,6 +518,7 @@ impl Surface {
                 Some((ParamRange::FULL_TURN, ParamRange::UNBOUNDED))
             }
             Self::Sphere(_) => Some((ParamRange::FULL_TURN, latitude)),
+            Self::Spindle(s) => Some((ParamRange::FULL_TURN, s.meridian_range())),
             Self::Torus(_) => Some((
                 ParamRange::FULL_TURN,
                 ParamRange {
@@ -441,6 +529,7 @@ impl Surface {
             )),
             Self::BSurface(s) => Some(s.ranges()),
             Self::RollingBall(s) => Some(s.ranges()),
+            Self::Offset(s) => Some(s.ranges()),
             Self::Swept(_) | Self::Spun(_) => None,
         }
     }

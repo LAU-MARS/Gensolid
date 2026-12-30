@@ -202,3 +202,308 @@ proptest! {
         prop_assert!(normal.cross(y.point-spine.eval(u).point).length()<P.solver());
     }
 }
+
+fn regular_section(radius: f64, theta: f64, reverse: bool) -> Result<()> {
+    let origin = Point3::new(-1., 2., 3.);
+    let radial = Vec3::new(theta.cos(), theta.sin(), 0.);
+    let frame = Frame::new(origin, Vec3::Z, radial, &P)?;
+    let plane = Surface::Plane(Plane::new(frame));
+    let cylinder = Surface::Cylinder(Cylinder::new(frame, 3. * radius, &P)?);
+    let center = origin + frame.z() * radius;
+    let ideal = Ellipse::new(
+        Frame::new(center, frame.z(), frame.x(), &P)?,
+        4. * radius,
+        4. * radius,
+        &P,
+    )?;
+    let ball = RollingBall::new(ideal, [&plane, &cylinder], [radius, radius], None, &P)?;
+    let cut = Surface::Plane(Plane::new(Frame::new(origin, frame.y(), frame.z(), &P)?));
+    let mut points = [
+        ball.eval(0., 0.).point,
+        ball.eval(0., 0.4).point,
+        ball.eval(0., 1.).point,
+    ];
+    if reverse {
+        points.reverse()
+    }
+    let curve = BlendSection::new(&ball, &cut, &points, &P)?;
+    let r = curve.range();
+    assert_eq!(curve.follows_normal_cross(), !reverse);
+    assert!(curve.eval(r.lo).point.distance(points[0]) <= P.solver());
+    assert!(curve.eval(r.hi).point.distance(points[2]) <= P.solver());
+    for j in 0..=16 {
+        let t = r.lo + (r.hi - r.lo) * f64::from(j) / 16.;
+        let d = curve.eval(t);
+        let q = frame.to_local(d.point);
+        assert!(q.y.abs() < P.solver());
+        assert!(((q.x - 4. * radius).hypot(q.z - radius) - radius).abs() < P.solver());
+        assert!(d.d1.dot(frame.y()).abs() < P.solver());
+        assert!(
+            d.d1.dot(d.point - (center + frame.x() * (4. * radius)))
+                .abs()
+                < P.solver()
+        );
+    }
+    let mut wrong = points;
+    wrong[1] = ball.eval(PI, 0.4).point;
+    assert!(BlendSection::new(&ball, &cut, &wrong, &P).is_err());
+    assert!(BlendSection::new(&ball, &plane, &points, &P).is_err());
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+    #[test]
+    fn transverse_sections_keep_the_plane_and_ball_equations(
+        radius in 0.01_f64..2.,
+        theta in -PI..PI,
+        reverse in any::<bool>(),
+    ) {
+        regular_section(radius,theta,reverse)?;
+    }
+}
+
+#[test]
+fn signed_cone_offsets_preserve_both_contacts() -> Result<()> {
+    use crate::{BCurve, Cone};
+    let slope: f64 = 0.5;
+    let a = 4.;
+    let frame = Frame::new(Point3::new(a - 1., 0., 0.), Vec3::X, Vec3::Z, &P)?;
+    let cone = Surface::Cone(Cone::new(Frame::WORLD, 3., slope.atan(), &P)?);
+    let plane = Surface::Plane(Plane::new(frame));
+    // Rational half-angle chart of the hyperbola for t in [0, 1/2].
+    let pole =
+        |w: f64, y: f64, r: f64| Point3::new(a, y / w, (r / w - 3. - 1_f64.hypot(slope)) / slope);
+    let points = vec![
+        pole(1., 0., a),
+        pole(1., a * 0.5, a),
+        pole(0.75, a, 1.25 * a),
+    ];
+    let mut wrong = points.clone();
+    wrong[1].y += 1.;
+    let conic = |p| BCurve::new(2, vec![0., 0., 0., 1., 1., 1.], p, Some(vec![1., 1., 0.75]));
+    let spine = conic(points)?;
+    let patch = RollingBall::on_cone_plane(spine.clone(), [&cone, &plane], [1., 1.], &P)?;
+    let edge = patch.contact(false)?;
+    let reverse = edge.clone().reversed();
+    assert!(!edge.range().periodic);
+    for i in 0..=16 {
+        let u = f64::from(i) / 16.;
+        let point = edge.eval(u).point;
+        assert!(
+            cone.analytic_distance(point)
+                .is_some_and(|x| x < P.solver())
+        );
+        assert!(point.distance(patch.eval(u, 0.).point) < P.solver());
+        assert!(
+            plane
+                .analytic_distance(patch.eval(u, 1.).point)
+                .is_some_and(|x| x < P.solver())
+        );
+        assert!(point.distance(reverse.eval(1. - u).point) < P.solver());
+        assert!((reverse.parameter(point) - (1. - u)).abs() < P.solver());
+        assert!((edge.eval(u).d1 + reverse.eval(1. - u).d1).length() < P.solver());
+    }
+    assert!(RollingBall::on_cone_plane(spine.clone(), [&cone, &plane], [-1., 1.], &P).is_err());
+    assert!(RollingBall::on_cone_plane(spine, [&cone, &plane], [1., -1.], &P).is_err());
+    assert!(RollingBall::on_cone_plane(conic(wrong)?, [&cone, &plane], [1., 1.], &P).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_parabolic_spine_can_be_regular_without_a_global_bound() -> Result<()> {
+    use crate::{BCurve, Cone};
+    let slope: f64 = 0.5;
+    let r = 3. + 1_f64.hypot(slope);
+    let frame = Frame::new(
+        Point3::new(3., 0., 0.),
+        Vec3::new(1., 0., slope),
+        Vec3::Y,
+        &P,
+    )?;
+    let cone = Surface::Cone(Cone::new(Frame::WORLD, 3., slope.atan(), &P)?);
+    let plane = Surface::Plane(Plane::new(frame));
+    // Shifted surfaces x + slope*z = r and rho = r + slope*z give
+    // z = y^2 / (4*r*slope). Restrict the arc to 1 <= y <= 3.
+    let pole = |y: f64, square: f64| {
+        let z = square / (4. * r * slope);
+        Point3::new(r - slope * z, y, z)
+    };
+    let spine = BCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![pole(1., 1.), pole(2., 3.), pole(3., 9.)],
+        None,
+    )?;
+    let patch = RollingBall::on_cone_plane(spine, [&plane, &cone], [1., 1.], &P)?;
+    for j in 0..=16 {
+        let u = f64::from(j) / 16.;
+        assert!(
+            plane
+                .analytic_distance(patch.eval(u, 0.).point)
+                .is_some_and(|x| x < P.solver())
+        );
+        assert!(
+            cone.analytic_distance(patch.eval(u, 1.).point)
+                .is_some_and(|x| x < P.solver())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn coaxial_cut_uses_the_alternate_chart() -> Result<()> {
+    let plane = Surface::Plane(Plane::new(Frame::WORLD));
+    let cylinder = Surface::Cylinder(Cylinder::new(Frame::WORLD, 3., &P)?);
+    let center = Frame::new(Point3::new(0., 0., 1.), Vec3::Z, Vec3::X, &P)?;
+    let spine = Ellipse::new(center, 4., 4., &P)?;
+    let ball = RollingBall::new(spine, [&plane, &cylinder], [1., 1.], None, &P)?;
+    let points = [0., 0.35, 0.7].map(|u| ball.eval(u, 0.5).point);
+    let cut = Surface::Cylinder(Cylinder::new(Frame::WORLD, points[0].x, &P)?);
+    let curve = BlendSection::new(&ball, &cut, &points, &P)?;
+    let r = curve.range();
+    assert!(curve.follows_normal_cross());
+    for j in 0..=16 {
+        let q = curve.eval(r.lo + (r.hi - r.lo) * f64::from(j) / 16.);
+        assert!(
+            cut.analytic_distance(q.point)
+                .is_some_and(|x| x < P.solver())
+        );
+        assert!((q.point.z - points[0].z).abs() < P.solver());
+        assert!(q.d1.z.abs() < P.solver());
+    }
+    Ok(())
+}
+
+#[test]
+fn finite_regular_cylinder_spine_preserves_its_directed_limits() -> Result<()> {
+    let small = Frame::from_axis(Point3::new(2., 0., 0.), Vec3::Z, &P)?;
+    let large = Frame::from_axis(Point3::ORIGIN, Vec3::Y, &P)?;
+    let tip = Point3::new(3., 0., 0.);
+    let a = Cylinder::new(small, 1., &P)?;
+    let b = Cylinder::new(large, 3., &P)?;
+    let q = Point3::new(1., 0., 8_f64.sqrt());
+    let full = CylinderSection::terminated(a, b, q, [tip, tip], false, &P)?;
+    let ends = [1., 5.].map(|t| full.eval(t).point);
+    let section = CylinderSection::terminated(a, b, q, ends, false, &P)?;
+    let supports = [
+        Cylinder::new(small, 0.5, &P)?,
+        Cylinder::new(large, 2.5, &P)?,
+    ];
+    let ball = RollingBall::on_cylinders(&section, supports, [0.5, 0.5], &P)?;
+    let edge = ball.contact(true)?;
+    assert_eq!(edge.range(), section.range());
+    assert!(!ball.ranges().0.periodic);
+    let reverse = edge.clone().reversed();
+    assert!(
+        edge.eval(edge.range().lo)
+            .point
+            .distance(reverse.eval(edge.range().hi).point)
+            < P.solver()
+    );
+    Ok(())
+}
+
+#[test]
+fn line_cliff_contacts_the_guide_and_the_original_cylinder() -> Result<()> {
+    let line = crate::Line::new(Point3::ORIGIN, Vec3::Z, &P)?;
+    let f = Frame::from_axis(Point3::ORIGIN, Vec3::Y, &P)?;
+    let support = Cylinder::new(f, 4., &P)?;
+    let curve = CylinderSection::new(
+        Cylinder::new(Frame::WORLD, 1., &P)?,
+        Cylinder::new(f, 5., &P)?,
+        Point3::new(1., 0., 24_f64.sqrt()),
+        false,
+        &P,
+    )?;
+    let ball = RollingBall::on_cliff_line(line, support, 1., true, &curve, &P)?;
+    assert!(ball.contact(false).is_err());
+    for j in 0..16 {
+        let u = TAU * f64::from(j) / 16.;
+        let rail = ball.eval(u, 0.).point;
+        let face = ball.eval(u, 1.).point;
+        assert!(rail.x.hypot(rail.y) < P.solver());
+        assert!((face.x.hypot(face.z) - 4.).abs() < P.solver());
+        assert!(ball.contact(true)?.eval(u).point.distance(face) < P.solver());
+    }
+    let other = crate::Line::new(Point3::new(1., 0., 0.), Vec3::Z, &P)?;
+    assert!(RollingBall::on_cliff_line(other, support, 1., true, &curve, &P).is_err());
+    Ok(())
+}
+
+#[test]
+fn transverse_conic_cut_stays_on_the_ball_and_plane() -> Result<()> {
+    let slope: f64 = 0.5;
+    let a = 4.;
+    let frame = Frame::new(Point3::new(a - 1., 0., 0.), Vec3::X, Vec3::Z, &P)?;
+    let cone = Surface::Cone(crate::Cone::new(Frame::WORLD, 3., slope.atan(), &P)?);
+    let plane = Surface::Plane(Plane::new(frame));
+    // Symmetric finite hyperbola. The whole transverse arc at its
+    // central parameter lies in the plane y=0.
+    let pole =
+        |w: f64, y: f64, r: f64| Point3::new(a, y / w, (r / w - 3. - 1_f64.hypot(slope)) / slope);
+    let poles = vec![
+        pole(0.75, -a, 1.25 * a),
+        pole(1.25, 0., 0.75 * a),
+        pole(0.75, a, 1.25 * a),
+    ];
+    let spine = crate::BCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        poles,
+        Some(vec![0.75, 1.25, 0.75]),
+    )?;
+    let ball = RollingBall::on_cone_plane(spine.clone(), [&cone, &plane], [1., 1.], &P)?;
+    let cut = Surface::Plane(Plane::new(Frame::from_axis(Point3::ORIGIN, Vec3::Y, &P)?));
+    let points = [0., 0.5, 1.].map(|v| ball.eval(0.5, v).point);
+    let section = BlendSection::new(&ball, &cut, &points, &P)?;
+    for i in 0..=16 {
+        let u = section.range().lo + (section.range().hi - section.range().lo) * f64::from(i) / 16.;
+        let q = section.eval(u);
+        assert!(q.point.y.abs() < P.solver());
+        assert!(q.d1.y.abs() < P.solver());
+        assert!((q.point.distance(spine.eval(0.5).point) - 1.).abs() < P.solver());
+    }
+    Ok(())
+}
+
+#[test]
+fn circular_cliff_arc_keeps_a_finite_contact_interval() -> Result<()> {
+    let guide = crate::Circle::new(Frame::WORLD, 3., &P)?;
+    let cylinder = Cylinder::new(Frame::WORLD, 2.5, &P)?;
+    let height = 0.75_f64.sqrt();
+    let witnesses =
+        [-0.25_f64, 0., 0.25].map(|u| Point3::new(3.5 * u.cos(), 3.5 * u.sin(), height));
+    let ball = RollingBall::on_cliff_arc(guide, cylinder, 1., false, &witnesses, &P)?;
+    let edge = ball.contact(false)?;
+    let r = edge.range();
+    assert!(!r.periodic);
+    assert!(ball.contact(true).is_err());
+    for i in 0..=8 {
+        let t = r.lo + (r.hi - r.lo) * f64::from(i) / 8.;
+        let a = edge.eval(t).point;
+        let b = ball.eval(t, 1.).point;
+        assert!((a.x.hypot(a.y) - 2.5).abs() < P.solver());
+        assert!((a.z - height).abs() < P.solver());
+        assert!((b.x.hypot(b.y) - 3.).abs() < P.solver());
+        assert!(b.z.abs() < P.solver());
+        assert!((edge.parameter(a) - t).abs() < P.linear());
+    }
+    Ok(())
+}
+#[test]
+fn an_inward_offset_cannot_amplify_a_spine_error_past_the_support_tube() -> Result<()> {
+    let f = Frame::from_axis(Point3::ORIGIN, Vec3::Y, &P)?;
+    let support = Cylinder::new(f, 2.125, &P)?;
+    let r = 1.125 + P.linear() * 0.875;
+    let cut = CylinderSection::new(
+        Cylinder::new(Frame::WORLD, 1., &P)?,
+        Cylinder::new(f, r, &P)?,
+        Point3::new(1., 0., (r * r - 1.).sqrt()),
+        false,
+        &P,
+    )?;
+    let line = crate::Line::new(Point3::ORIGIN, Vec3::Z, &P)?;
+    assert!(RollingBall::on_cliff_line(line, support, -1., true, &cut, &P).is_err());
+    Ok(())
+}

@@ -9,7 +9,7 @@ pub(super) fn section(
     b: &Surface,
     orientation: f64,
     chart: &[Point3],
-    _limits: [Point3; 2],
+    limits: [Point3; 2],
     p: &Precision,
 ) -> Result<Curve> {
     let (c, other, swapped) = match (a, b) {
@@ -25,6 +25,19 @@ pub(super) fn section(
             Ok(curve) => return Ok(Curve::QuadricSection(Box::new(curve))),
             Err(e) => error = e,
         }
+    }
+    if let Surface::Torus(torus) = other
+        && let Some(&seed) = chart.get(chart.len() / 2)
+        && let Ok(arc) = QuadricSection::tangent_torus_arc(
+            c,
+            *torus,
+            seed,
+            limits,
+            orientation.is_sign_negative() ^ swapped,
+            p,
+        )
+    {
+        return Ok(Curve::QuadricSection(Box::new(arc)));
     }
     Err(error)
 }

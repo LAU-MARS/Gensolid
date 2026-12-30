@@ -10,6 +10,100 @@ fn segment(a: Point3, b: Point3) -> Result<BCurve> {
 }
 
 #[test]
+fn an_outside_control_point_does_not_put_the_uv_trace_outside_a_patch() -> Result<()> {
+    let p = Precision::DEFAULT;
+    let patch = gensolid_geom::BSurface::new(
+        1,
+        1,
+        vec![0., 0., 1., 1.],
+        vec![0., 0., 1., 1.],
+        2,
+        2,
+        vec![
+            Point3::ORIGIN,
+            Point3::new(0., 1., 0.),
+            Point3::new(1., 0., 0.),
+            Point3::new(1., 1., 0.),
+        ],
+        None,
+    )?;
+    let surfaces = BTreeMap::from([
+        (0, Support::Surface(Surface::BSurface(patch))),
+        (
+            1,
+            Support::Surface(Surface::Plane(Plane::new(Frame::WORLD))),
+        ),
+    ]);
+    let endpoints = [Point3::new(0., 0.25, 0.), Point3::new(1., 0.25, 0.)];
+    for y in [-0.125, -1.] {
+        let original = BCurve::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![endpoints[0], Point3::new(0.5, y, 0.), endpoints[1]],
+            Some(vec![1., 0.5, 1.]),
+        )?;
+        let mut sides = [0, 1].map(|id| Side {
+            id,
+            surface: id,
+            uv: original.clone(),
+            endpoints,
+        });
+        let result = lift::align::resolve(&mut sides, &surfaces, false, p.linear() * 1024., &p);
+        if y < -0.5 {
+            // Both sides agree, but the trace itself leaves the patch.
+            assert!(result.is_err());
+            continue;
+        }
+        result?;
+        assert!(sides[0].uv.points().iter().all(|q| q.y >= 0.));
+        for i in 0..=128 {
+            let t = f64::from(i) / 128.;
+            assert!(sides[0].uv.eval(t).point.distance(original.eval(t).point) <= p.solver());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sweep_domain_rounding_is_measured_in_space() -> Result<()> {
+    let p = Precision::DEFAULT;
+    let profile = segment(Point3::ORIGIN, Point3::new(2., 0., 0.))?;
+    let surfaces = BTreeMap::from([
+        (0, Support::Sweep(Curve::BCurve(profile), Vec3::Y)),
+        (
+            1,
+            Support::Surface(Surface::Plane(Plane::new(Frame::WORLD))),
+        ),
+    ]);
+    let endpoints = [Point3::ORIGIN, Point3::new(0., 1., 0.)];
+    for offset in [p.solver() / 4., p.solver()] {
+        let uv = segment(Point3::new(-offset, 0., 0.), Point3::new(-offset, 1., 0.))?;
+        let mut sides = [
+            Side {
+                id: 0,
+                surface: 0,
+                uv,
+                endpoints,
+            },
+            Side {
+                id: 1,
+                surface: 1,
+                uv: segment(endpoints[0], endpoints[1])?,
+                endpoints,
+            },
+        ];
+        let result = lift::align::resolve(&mut sides, &surfaces, false, p.linear(), &p);
+        if offset * 2. > p.solver() {
+            assert!(result.is_err());
+        } else {
+            result?;
+            assert_eq!(sides[0].uv.points(), endpoints);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_shared_edge_must_fit_both_original_tubes_after_alignment() -> Result<()> {
     let p = Precision::DEFAULT;
     let tol = p.linear() * 128.;
@@ -105,6 +199,70 @@ fn an_interior_excursion_is_not_a_tolerant_carrier() -> Result<()> {
 }
 
 #[test]
+fn a_fin_can_cross_the_crease_at_a_periodic_spline_seam() -> Result<()> {
+    let p = Precision::DEFAULT;
+    let tol = p.linear() * 64.;
+    let poles = [(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.)]
+        .into_iter()
+        .flat_map(|(x, y)| [0., 1.].map(|z| Point3::new(x, y, z)))
+        .collect();
+    let patch = gensolid_geom::BSurface::new(
+        1,
+        1,
+        vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+        vec![0., 0., 1., 1.],
+        5,
+        2,
+        poles,
+        None,
+    )?
+    .with_periods(true, false, &p)?;
+    let surfaces = BTreeMap::from([
+        (0, Support::Surface(Surface::BSurface(patch))),
+        (
+            1,
+            Support::Surface(Surface::Plane(Plane::new(Frame::WORLD))),
+        ),
+    ]);
+    let endpoints = [Point3::new(0., 0.5, 0.), Point3::new(0.5, 0., 0.)];
+    let a = Side {
+        id: 0,
+        surface: 0,
+        uv: segment(Point3::new(0.875, 0., 0.), Point3::new(1.125, 0., 0.))?,
+        endpoints,
+    };
+    let b = |corner| -> Result<Side> {
+        Ok(Side {
+            id: 1,
+            surface: 1,
+            uv: BCurve::new(
+                1,
+                vec![0., 0., 0.5, 1., 1.],
+                vec![endpoints[0], corner, endpoints[1]],
+                None,
+            )?,
+            endpoints,
+        })
+    };
+    let mut sides = [a, b(Point3::ORIGIN)?];
+    let (curve, range) = carrier(&sides, &surfaces, false, tol, &p)?;
+    for i in 0..=32 {
+        let t = f64::from(i) / 32.;
+        let expected = sides[1].uv.eval(t).point;
+        assert!(
+            curve
+                .eval(range.lo + t * (range.hi - range.lo))
+                .point
+                .distance(expected)
+                <= p.solver()
+        );
+    }
+    sides[1] = b(Point3::new(tol * 4., tol * 4., 0.))?;
+    assert!(carrier(&sides, &surfaces, false, tol, &p).is_err());
+    Ok(())
+}
+
+#[test]
 fn a_periodic_pcurve_can_be_split_across_a_closed_uv_seam() -> Result<()> {
     let p = Precision::DEFAULT;
     for weights in [None, Some(vec![1., 2., 3., 1.])] {
@@ -166,6 +324,139 @@ fn vertexless_uv_ring_requires_a_complete_verified_period() -> Result<()> {
     let (curve, r) = carrier(&pair(&uv), &surfaces, true, p.linear() * 4096., &p)?;
     assert!(r.periodic && curve.range().periodic);
     assert!(carrier(&pair(&partial), &surfaces, true, p.linear() * 4096., &p).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_swept_offset_pcurve_keeps_the_normal_derivative_and_original_edge_tube() -> Result<()> {
+    let p = Precision::DEFAULT;
+    let tol = p.linear() * 2048.;
+    // P(u,v) = (u, u², v).  Its unit normal is (2u,-1,0)/sqrt(1+4u²).
+    let profile = BCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![
+            Point3::ORIGIN,
+            Point3::new(0.5, 0., 0.),
+            Point3::new(1., 1., 0.),
+        ],
+        None,
+    )?;
+    let d = 0.03125;
+    let offset = gensolid_geom::NormalOffset::swept(profile, Vec3::Z, d, &p)?;
+    let s = Support::Surface(Surface::Offset(Box::new(offset)));
+    let uv = segment(Point3::new(0., -1., 0.), Point3::new(1., 1., 0.))?;
+    let trace = shared_carrier(&s, &uv, false, &p)?;
+    let endpoints = [0., 1.].map(|t| trace.eval(t).point);
+    for j in 0..=16 {
+        let t = f64::from(j) / 16.;
+        let h = (1. + 4. * t * t).sqrt();
+        let point = Point3::new(t + 2. * d * t / h, t * t - d / h, 2. * t - 1.);
+        let du = Vec3::new(1., 2. * t, 0.) * (1. + 2. * d / h.powi(3));
+        let value = trace.eval(t);
+        assert!(value.point.distance(point) <= p.solver());
+        assert!((value.d1 - du - Vec3::Z * 2.).length() <= p.solver());
+    }
+    let surfaces = BTreeMap::from([(0, s)]);
+    let mut sides = [0, 1].map(|id| Side {
+        id,
+        surface: 0,
+        uv: uv.clone(),
+        endpoints,
+    });
+    carrier(&sides, &surfaces, false, tol, &p)?;
+    sides[1].uv = BCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![
+            uv.points()[0],
+            Point3::new(0.5, 8. * tol, 0.),
+            uv.points()[1],
+        ],
+        None,
+    )?;
+    assert!(carrier(&sides, &surfaces, false, tol, &p).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_shared_pcurve_ring_needs_a_spatially_closed_period() -> Result<()> {
+    let p = Precision::DEFAULT;
+    let s = Support::Surface(Surface::Cylinder(Cylinder::new(Frame::WORLD, 10., &p)?));
+    let open = segment(Point3::ORIGIN, Point3::new(1., 0., 0.))?;
+    shared_carrier(&s, &open, false, &p)?;
+    assert!(shared_carrier(&s, &open, true, &p).is_err());
+    let periodic = |gap| -> Result<BCurve> {
+        BCurve::new(
+            1,
+            vec![0., 0., 1., 2., 3., 3.],
+            vec![
+                Point3::ORIGIN,
+                Point3::new(0.5, 1., 0.),
+                Point3::new(1., 0., 0.),
+                Point3::new(gap, 0., 0.),
+            ],
+            None,
+        )?
+        .into_periodic(&p)
+    };
+    let closed = shared_carrier(&s, &periodic(0.)?, true, &p)?;
+    assert!(closed.range().periodic);
+    // The angle gap passes the UV test but the cylinder amplifies it.
+    let gap = periodic(p.linear() / 2.)?;
+    assert!(shared_carrier(&s, &gap, true, &p).is_err());
+    assert!(shared_carrier(&s, &gap, false, &p).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_shared_pcurve_cannot_jump_between_disconnected_supports() -> Result<()> {
+    let knots = vec![0., 0., 0.5, 0.5, 1., 1.];
+    let profile = [1., 2., 4., 5.].map(|x| Point3::new(x, 0., x));
+    let c = Curve::BCurve(BCurve::new(1, knots.clone(), profile.to_vec(), None)?);
+    let patch = gensolid_geom::BSurface::new(
+        1,
+        1,
+        knots,
+        vec![0., 0., 1., 1.],
+        4,
+        2,
+        profile.into_iter().flat_map(|q| [q, q + Vec3::Y]).collect(),
+        None,
+    )?;
+    for s in [
+        Support::Spin(c.clone(), Point3::ORIGIN, Vec3::Z),
+        Support::Sweep(c, Vec3::Y),
+        Support::Surface(Surface::BSurface(patch)),
+    ] {
+        assert!(check_shared_support(&s).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_trimmed_spun_pcurve_keeps_both_velocity_components() -> Result<()> {
+    use std::f64::consts::FRAC_PI_2;
+    let p = Precision::DEFAULT;
+    let origin = Point3::new(3., -1., 2.);
+    let profile = segment(origin + Vec3::X * 2., origin + Vec3::new(3., 3., 0.))?;
+    let s = Support::Spin(Curve::BCurve(profile), origin, Vec3::Y);
+    check_shared_support(&s)?;
+    let uv = segment(Point3::ORIGIN, Point3::new(1., FRAC_PI_2, 0.))?;
+    let Curve::SurfaceTrace(c) = shared_carrier(&s, &uv, false, &p)? else {
+        return Err(gensolid_core::Error::internal("missing shared trace"));
+    };
+    let cut = c.trim([0.25, 0.75])?;
+    for t in [0.25, 0.5, 0.75] {
+        let (sin, cos) = (FRAC_PI_2 * t).sin_cos();
+        let radial = Vec3::new(cos, 0., -sin);
+        let tangent = Vec3::new(-sin, 0., -cos);
+        let point = origin + radial * (2. + t) + Vec3::Y * (3. * t);
+        let velocity = radial + tangent * ((2. + t) * FRAC_PI_2) + Vec3::Y * 3.;
+        let value = cut.eval(t);
+        assert!(value.point.distance(point) <= p.solver());
+        assert!((value.d1 - velocity).length() <= p.solver());
+    }
     Ok(())
 }
 

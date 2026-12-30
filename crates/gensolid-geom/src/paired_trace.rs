@@ -4,7 +4,7 @@ use crate::{Curve, CurveDerivs, ParamRange};
 use gensolid_core::{Error, Precision, Result};
 use gensolid_math::{Interval, Point3, Sign, Vec3};
 
-fn seam_closed(a: Point3, b: Point3, p: &Precision) -> bool {
+pub(crate) fn seam_closed(a: Point3, b: Point3, p: &Precision) -> bool {
     if !a.is_finite() || !b.is_finite() {
         return false;
     }

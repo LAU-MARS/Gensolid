@@ -4,8 +4,8 @@
 use crate::{
     BCurve, BSurface, Cone, Curve, CurveDerivs, Cylinder, ParamRange, Plane, Sphere, Surface, Torus,
 };
-use gensolid_core::{Error, Result};
-use gensolid_math::{Interval, Sign, Vec3};
+use gensolid_core::{Error, Precision, Result};
+use gensolid_math::{Interval, Point3, Sign, Vec3};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Support {
@@ -14,8 +14,12 @@ enum Support {
     Cone(Cone),
     Sphere(Sphere),
     Torus(Torus),
+    Spindle(crate::Spindle),
     Patch(BSurface),
+    Offset(Box<crate::NormalOffset>),
+    RollingBall(Box<crate::RollingBall>),
     Sweep(Curve, Vec3),
+    Spin(Curve, Point3, Vec3),
 }
 
 /// The image of a UV curve under a surface parameterization. Domain and
@@ -40,7 +44,10 @@ impl SurfaceTrace {
             Surface::Cone(s) => Support::Cone(*s),
             Surface::Sphere(s) => Support::Sphere(*s),
             Surface::Torus(s) => Support::Torus(*s),
+            Surface::Spindle(s) => Support::Spindle(*s),
             Surface::BSurface(s) => Support::Patch(s.clone()),
+            Surface::Offset(s) => Support::Offset(s.clone()),
+            Surface::RollingBall(s) => Support::RollingBall(s.clone()),
             _ => return Err(Error::unimplemented("unsupported trace surface")),
         };
         Ok(Self { support, uv })
@@ -64,6 +71,39 @@ impl SurfaceTrace {
         })
     }
 
+    /// Lift a trim on a surface of revolution. U is the generator
+    /// parameter and V the rotation angle about the supplied unit axis.
+    pub fn spun(
+        profile: &Curve,
+        origin: Point3,
+        axis: Vec3,
+        uv: BCurve,
+        precision: &Precision,
+    ) -> Result<Self> {
+        if !origin.is_finite()
+            || !axis.is_finite()
+            || (axis.length() - 1.).abs() > precision.angular()
+        {
+            return Err(Error::invalid_argument("invalid trace revolution axis"));
+        }
+        if matches!(profile, Curve::SurfaceTrace(_) | Curve::PairedTrace(_)) {
+            return Err(Error::unimplemented("nested trace revolution"));
+        }
+        check_domain(&uv, profile.range(), ParamRange::FULL_TURN)?;
+        Ok(Self {
+            support: Support::Spin(profile.clone(), origin, axis),
+            uv,
+        })
+    }
+
+    /// Restrict a non-wrapping interval in the original parameter.
+    pub fn trim(&self, span: [f64; 2]) -> Result<Self> {
+        Ok(Self {
+            support: self.support.clone(),
+            uv: self.uv.trim(span)?,
+        })
+    }
+
     /// Underlying UV spline.
     pub fn parameter_curve(&self) -> &BCurve {
         &self.uv
@@ -83,6 +123,18 @@ impl SurfaceTrace {
         self.compose(self.uv.upper_limit())
     }
 
+    /// Verify the spatial end limits, independently of the UV periodic
+    /// flag. A small UV gap can expand on a large or steep support.
+    pub fn check_closure(&self, precision: &Precision) -> Result<()> {
+        let first = self.eval(self.range().lo).point;
+        // Evaluating a periodic curve at hi would wrap to lo.
+        let last = self.upper_limit().point;
+        if !crate::paired_trace::seam_closed(first, last, precision) {
+            return Err(Error::unimplemented("open spatial surface trace seam"));
+        }
+        Ok(())
+    }
+
     fn compose(&self, q: CurveDerivs) -> CurveDerivs {
         let (u, v) = (q.point.x, q.point.y);
         let d = match &self.support {
@@ -91,7 +143,21 @@ impl SurfaceTrace {
             Support::Cone(s) => s.eval(u, v),
             Support::Sphere(s) => s.eval(u, v),
             Support::Torus(s) => s.eval(u, v),
+            Support::Spindle(s) => s.eval(u, v),
             Support::Patch(s) => s.eval(u, v),
+            Support::Offset(s) => s.eval(u, v),
+            Support::RollingBall(s) => s.eval(u, v),
+            Support::Spin(profile, origin, axis) => {
+                let c = profile.eval(u);
+                let (sin, cos) = v.sin_cos();
+                let rotate =
+                    |w: Vec3| w * cos + axis.cross(w) * sin + *axis * (axis.dot(w) * (1. - cos));
+                let rel = rotate(c.point - *origin);
+                return CurveDerivs {
+                    point: *origin + rel,
+                    d1: rotate(c.d1) * q.d1.x + axis.cross(rel) * q.d1.y,
+                };
+            }
             Support::Sweep(profile, axis) => {
                 let c = profile.eval(u);
                 return CurveDerivs {

@@ -102,3 +102,92 @@ fn wrong_seed_singular_contacts_and_coincident_axes_fail() -> Result<()> {
     }
     Ok(())
 }
+
+proptest! {
+    #[test]
+    fn parallel_spindle_sections_keep_the_signed_sheet(
+        azimuth in 0.0..TAU,
+        tilt in 0.0..TAU,
+        translation in prop::array::uniform3(-1.0..1.0),
+        scale in 0.02f64..2.,
+        t in -TAU..TAU,
+        anti in any::<bool>(),
+        lower in any::<bool>(),
+        reverse in any::<bool>(),
+    ) {
+        let (s,c) = azimuth.sin_cos();
+        let (v,w) = tilt.sin_cos();
+        let [x,y,z] = translation;
+        let origin = Point3::new(x,y,z);
+        let frame = Frame::new(origin,Vec3::new(c*v,s*v,w),Vec3::new(-s,c,0.),&P)?;
+        let axis = if anti { -frame.z() } else { frame.z() };
+        // Two complete height graphs and three ovals. Both apple
+        // examples traverse rho = minor - major without a turn.
+        for (d,r,major,minor) in [
+            (1.,0.75,0.5,1.5),
+            (0.75,0.25,-0.5,2.),
+            (2.5,2.,0.5,1.5),
+            (1.5,0.5,-0.5,2.),
+            (0.5,1.75,1.,1.),
+        ] {
+            let (d,r,major,minor) = (d*scale,r*scale,major*scale,minor*scale);
+            let f = Frame::new(origin+frame.x()*d,axis,frame.x(),&P)?;
+            let cylinder = Cylinder::new(f,r,&P)?;
+            let spindle = Surface::Spindle(crate::Spindle::new(frame,major,minor,&P)?);
+            let rho = (d-r).abs();
+            let h = ((minor+major-rho)*(minor-major+rho)).sqrt();
+            let height = if lower { -h } else { h };
+            let seed = origin+frame.x()*(d-r)+axis*height;
+            check(cylinder,spindle,seed,t,reverse)?;
+        }
+    }
+}
+
+#[test]
+fn spindle_rejects_polar_grazing_and_opposite_sheet_sections() -> Result<()> {
+    let apple = Surface::Spindle(crate::Spindle::new(Frame::WORLD, 0.5, 1.5, &P)?);
+    let cylinder = |d| -> Result<Cylinder> {
+        let f = Frame::from_axis(Point3::new(d, 0., 0.), Vec3::Z, &P)?;
+        Cylinder::new(f, 0.5, &P)
+    };
+    // Use a regular witness away from the unresolved contact. A local
+    // Newton solution cannot certify the rest of the component.
+    for gap in [0., P.default_local()] {
+        let z = (2.25 - (0.5 + gap).powi(2)).sqrt();
+        let seed = Point3::new(1. + gap, 0., z);
+        for d in [0.5 + gap, 1.5 + gap] {
+            assert!(QuadricSection::new(cylinder(d)?, &apple, seed, false, &P).is_err());
+        }
+    }
+    let touch = Point3::new(2., 0., 0.);
+    assert!(QuadricSection::new(cylinder(2.5)?, &apple, touch, false, &P).is_err());
+    let lemon = Surface::Spindle(crate::Spindle::new(Frame::WORLD, -0.5, 1.5, &P)?);
+    let wrong = Point3::new(0.5, 0., 1.25f64.sqrt());
+    assert!(QuadricSection::new(cylinder(1.)?, &apple, wrong, false, &P).is_err());
+    assert!(QuadricSection::new(cylinder(1.)?, &lemon, wrong, false, &P).is_ok());
+    Ok(())
+}
+
+#[test]
+fn narrow_spindle_oval_preserves_both_turn_radii() -> Result<()> {
+    let d = 256.;
+    let near = 2_f64.powi(-26);
+    let outer = 10.01 * 2_f64.powi(-18);
+    let frame = Frame::from_axis(Point3::new(d, 0., 0.), Vec3::Z, &P)?;
+    let cylinder = Cylinder::new(frame, d - near, &P)?;
+    let support = Surface::Spindle(crate::Spindle::new(
+        Frame::WORLD,
+        outer * 0.5,
+        outer * 0.5,
+        &P,
+    )?);
+    let seed = Point3::new(near, 0., (near * (outer - near)).sqrt());
+    let section = QuadricSection::new(cylinder, &support, seed, false, &P)?;
+    for t in [0., PI] {
+        let turn = section.eval(t);
+        assert!(turn.point.z.abs() < P.solver());
+        assert!((turn.point.x.hypot(turn.point.y) - outer).abs() < P.solver());
+        assert!(turn.d1.length() > P.solver());
+    }
+    Ok(())
+}

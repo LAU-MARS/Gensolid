@@ -1,9 +1,12 @@
-//! Analytic intersections of a cylinder with a cone, sphere or ring torus.
+//! Analytic sections of a cylinder with a cone, sphere or toroidal surface.
 //! Use the cylinder azimuth, or a regular change of variable at the turns
 //! of an oval. Input points select a component, never its shape.
+mod bounds;
 mod crossed;
 mod height;
+mod meridian;
 mod skew;
+mod tangent;
 
 use crate::{CurveDerivs, Cylinder, ParamRange, Surface};
 use gensolid_core::{Error, Precision, Result};
@@ -40,10 +43,13 @@ enum Law {
     Product(Product),
     Skew(skew::Skew),
     Crossed(crossed::Crossed),
+    Tangent(tangent::Tangent),
     ParallelTouch(Denominator, f64),
+    Meridian(meridian::Meridian),
 }
 
-/// A complete periodic branch on a cylinder. At the seed its positive tangent
+/// A complete component or a branch between two tangent limits on a cylinder.
+/// At the seed its positive tangent
 /// follows the cross product of the outward support normals unless reversed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuadricSection {
@@ -54,9 +60,29 @@ pub struct QuadricSection {
 }
 
 impl QuadricSection {
+    /// Phase of the first possible contact on a cylinder/ring section.
+    /// Only called on the tube branches of a rolling-ball construction.
+    pub(crate) fn contact_phase(&self) -> Option<f64> {
+        match self.law {
+            // h is a nonzero multiple of sin(t) divided by a positive
+            // denominator. The torus normal has a nonzero axial component
+            // except at integer multiples of pi.
+            Law::ParallelTouch(..) => Some(0.),
+            // On perpendicular equal-radius supports rho-R = +/-r cos(t).
+            // A full height graph has h != 0, so the torus normal has
+            // nonzero projection onto the cylinder axis except at cos(t)=0.
+            Law::Product(product)
+                if matches!(product.height_law(), (_, None, height::Domain::Full(_))) =>
+            {
+                Some(std::f64::consts::FRAC_PI_2)
+            }
+            _ => None,
+        }
+    }
+
     /// Select the branch through a regular point. The cylinder is the first
-    /// support. Off-axis spheres, cones and selected cuts of ring tori are
-    /// supported. Ambiguous roots and singular seeds return an error.
+    /// support. Includes parallel cuts of a spindle's nonnegative radial
+    /// sheet. Ambiguous roots and singular seeds return an error.
     pub fn new(
         cylinder: Cylinder,
         other: &Surface,
@@ -79,6 +105,7 @@ impl QuadricSection {
             ),
             Surface::Sphere(s) => (s.frame().origin(), axis, 0., s.radius()),
             Surface::Torus(t) => (t.frame().origin(), t.frame().z(), t.radii().0, t.radii().1),
+            Surface::Spindle(t) => (t.frame().origin(), t.frame().z(), t.radii().0, t.radii().1),
             _ => return Err(bad()),
         };
         let origin = base.origin() + axis * (center - base.origin()).dot(axis);
@@ -135,6 +162,10 @@ impl QuadricSection {
                     one,
                     None,
                 )?
+            }
+            Surface::Spindle(_) if parallel => {
+                extent += minor;
+                Law::Product(Product::spindle(d, r, main, minor, q, p)?)
             }
             Surface::Torus(_) if parallel => {
                 let inner = main - minor;
@@ -229,7 +260,7 @@ impl QuadricSection {
         let m = match other {
             Surface::Cone(_) => unit(unit(radial)? - z * minor)?,
             Surface::Sphere(_) => unit(v)?,
-            Surface::Torus(_) => unit(v - unit(radial)? * main)?,
+            Surface::Torus(_) | Surface::Spindle(_) => unit(v - unit(radial)? * main)?,
             _ => return Err(bad()),
         };
         let alignment = unit(witness.d1)?.dot(n.cross(m));
@@ -237,9 +268,13 @@ impl QuadricSection {
         Ok(section)
     }
 
-    /// One turn around the selected component.
+    /// One turn around a regular component or a finite axial interval.
     pub const fn range(&self) -> ParamRange {
-        ParamRange::FULL_TURN
+        match self.law {
+            Law::Tangent(c) => c.range,
+            Law::Meridian(_) => ParamRange::bounded(0., std::f64::consts::PI),
+            _ => ParamRange::FULL_TURN,
+        }
     }
 
     /// Inverse at a point on the selected component. This need not be the
@@ -250,6 +285,8 @@ impl QuadricSection {
             Law::Product(product) => product.parameter(self.radius, q),
             Law::Skew(curve) => curve.parameter(self.radius, q),
             Law::Crossed(curve) => curve.parameter(self.radius, q),
+            Law::Tangent(c) => return c.range.normalize(q.z * self.direction),
+            Law::Meridian(c) => return c.parameter(q, self.direction),
             _ => q.y.atan2(q.x),
         };
         (self.direction * t).rem_euclid(TAU)
@@ -258,6 +295,7 @@ impl QuadricSection {
     /// Evaluate position and exact first derivative of the section.
     pub fn eval(&self, t: f64) -> CurveDerivs {
         let r = self.radius;
+        let input = t;
         let t = t * self.direction;
         let (u, du, h, dh) = match self.law {
             Law::Cone {
@@ -276,6 +314,13 @@ impl QuadricSection {
             }
             Law::Product(product) => product.eval(r, t),
             Law::Skew(curve) => curve.eval(r, t),
+            Law::Tangent(curve) => {
+                let (point, tangent) = curve.eval(r, t);
+                return CurveDerivs {
+                    point: self.frame.to_world(point),
+                    d1: self.frame.vector_to_world(tangent) * self.direction,
+                };
+            }
             Law::Crossed(curve) => {
                 let (point, tangent) = curve.eval(r, t);
                 return CurveDerivs {
@@ -286,6 +331,13 @@ impl QuadricSection {
             Law::ParallelTouch(d, k) => {
                 let (h, dh) = height::parallel_touch(d, r, k, t);
                 (t, 1., h, dh)
+            }
+            Law::Meridian(m) => {
+                let (q, d) = m.eval(r, self.range().normalize(input), self.direction);
+                return CurveDerivs {
+                    point: self.frame.to_world(q),
+                    d1: self.frame.vector_to_world(d),
+                };
             }
         };
         let (s, c) = u.sin_cos();

@@ -5,9 +5,35 @@ use gensolid_geom::BCurve;
 use gensolid_math::{Interval, Sign};
 use parasolid_core::brep::SurfaceKind;
 
-// Only a constant-speed isoparameter on a periodic analytic axis may
-// continue past a nonperiodic UV domain. Keep the angle unwrapped so
-// that the short crossing has the correct sense and derivative.
+// The active knot interval excludes the extra knots of an unclamped
+// periodic axis. Count multiplicities from each end without expanding
+// the surface's full knot vectors for every incident trim.
+fn spline_period(knots: &[f64], multiplicities: &[u16], degree: usize) -> Result<Interval> {
+    let ends = |reverse: bool| {
+        let mut skip = degree;
+        for i in 0..knots.len() {
+            let k = if reverse { knots.len() - 1 - i } else { i };
+            let count = usize::from(*multiplicities.get(k)?);
+            if skip < count {
+                return Some(Interval::point(knots[k]));
+            }
+            skip -= count;
+        }
+        None
+    };
+    let (Some(a), Some(b)) = (ends(false), ends(true)) else {
+        return Err(Error::parse("missing XT periodic surface knot"));
+    };
+    let span = b - a;
+    if span.sign() != Some(Sign::Positive) {
+        return Err(Error::parse("invalid XT surface period"));
+    }
+    Ok(span)
+}
+
+// A constant-speed isoparameter can continue past its finite UV domain
+// on a verified periodic support. Keep the coordinate unwrapped so the
+// short crossing has the correct sense and derivative.
 pub(super) fn on_surface(
     c: &BCurve,
     span: [f64; 2],
@@ -25,37 +51,63 @@ pub(super) fn on_surface(
     }
     let a = c.points()[0];
     let b = c.points()[1];
-    let delta = if same(a.y, b.y)
+    let i = Interval::point;
+    let angle = i(std::f64::consts::TAU);
+    let (delta, turn, slack) = if let SurfaceKind::Nurbs(n) = surface {
+        let (delta, period) = if n.u_periodic && same(a.y, b.y) {
+            (
+                b.x - a.x,
+                spline_period(
+                    &n.u_knots,
+                    &n.u_knot_multiplicities,
+                    usize::from(n.u_degree),
+                )?,
+            )
+        } else if n.v_periodic && same(a.x, b.x) {
+            (
+                b.y - a.y,
+                spline_period(
+                    &n.v_knots,
+                    &n.v_knot_multiplicities,
+                    usize::from(n.v_degree),
+                )?,
+            )
+        } else {
+            return parameter_curve(c, span, p);
+        };
+        (delta, period, (period * i(p.angular())).lo())
+    } else if same(a.y, b.y)
         && matches!(
             surface,
             SurfaceKind::Cylinder { .. }
                 | SurfaceKind::Cone { .. }
                 | SurfaceKind::Sphere { .. }
                 | SurfaceKind::Torus { .. }
-        ) {
-        b.x - a.x
+        )
+    {
+        (b.x - a.x, angle, p.angular())
     } else if same(a.x, b.x)
         && matches!(
             surface,
             SurfaceKind::Torus { .. } | SurfaceKind::Spun { .. }
         )
     {
-        b.y - a.y
+        (b.y - a.y, angle, p.angular())
     } else {
         return parameter_curve(c, span, p);
     };
-    let i = Interval::point;
-    let turn = i(std::f64::consts::TAU);
     let width = r.hi - r.lo;
     let sweep = (i(span[1]) - i(span[0])) * i(delta.abs()) * super::lift::inv(i(width))?;
     let difference = i(delta.abs()) - turn;
-    if difference.lo() < -p.angular()
-        || difference.hi() > p.angular()
-        || (turn + i(p.angular()) - sweep).sign() != Some(Sign::Positive)
+    if difference.lo() < -slack
+        || difference.hi() > slack
+        || (turn + i(slack) - sweep).sign() != Some(Sign::Positive)
         || span[0] < r.lo - width
         || span[1] > r.hi + width
     {
-        return Err(Error::unimplemented("XT angular trim is not a single turn"));
+        return Err(Error::unimplemented(
+            "XT periodic trim is not a single turn",
+        ));
     }
     let poles = span.map(|t| a + (b - a) * ((t - r.lo) / width));
     BCurve::new(
@@ -75,6 +127,23 @@ pub(super) fn same(a: f64, b: f64) -> bool {
 /// exact UV join. The finite restriction of an arc remains nonperiodic.
 pub(super) fn parameter_curve(c: &BCurve, [lo, hi]: [f64; 2], p: &Precision) -> Result<BCurve> {
     let r = c.range();
+    // Nonperiodic UV limits can overrun a clamped end. The continuation
+    // is still subject to the support-domain, endpoint and paired-tube
+    // checks. Neither extrapolation nor a UV clamp can replace those tests.
+    if !r.periodic
+        && (lo < r.lo || hi > r.hi)
+        && (Interval::point(hi.min(r.hi)) - Interval::point(lo.max(r.lo))).sign()
+            == Some(Sign::Positive)
+    {
+        let mut extended = c.clone();
+        if lo < r.lo {
+            extended = extended.continued(lo)?;
+        }
+        if hi > r.hi {
+            extended = extended.continued(hi)?;
+        }
+        return trim(&extended, [lo, hi]);
+    }
     let (start, end) = if r.periodic && (lo < r.lo || hi > r.hi) {
         let start = r.normalize(lo);
         (start, start + (hi - lo))

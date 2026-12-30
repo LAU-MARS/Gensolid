@@ -5,6 +5,137 @@ use std::f64::consts::{FRAC_PI_4, TAU};
 
 const P: Precision = Precision::DEFAULT;
 
+fn bilinear(point: impl Fn(f64, f64) -> Point3) -> Result<gensolid_geom::BSurface> {
+    gensolid_geom::BSurface::new(
+        1,
+        1,
+        vec![0., 0., 1., 1.],
+        vec![0., 0., 1., 1.],
+        2,
+        2,
+        vec![point(0., 0.), point(0., 1.), point(1., 0.), point(1., 1.)],
+        None,
+    )
+}
+
+#[test]
+fn directed_spline_pair_requires_both_supports_and_ordered_chart() -> Result<()> {
+    let a = bilinear(|u, v| Point3::new(u, v, 0.))?;
+    let b = bilinear(|u, v| Point3::new(u, 0.5, v - 0.5))?;
+    let pair = [Surface::BSurface(a), Surface::BSurface(b)];
+    let mut chart = [0.25, 0.5, 0.75].map(|u| Point3::new(u, 0.5, 0.));
+    let c = select_chart(pair.clone(), 1., &chart)?;
+    assert!(matches!(c, Curve::PatchSection(_)));
+    assert!(c.eval(0.5).point.distance(chart[1]) < P.solver());
+    assert!(select_chart(pair.clone(), -1., &chart).is_err());
+    chart[1].y += P.linear() * 2.;
+    assert!(select_chart(pair, 1., &chart).is_err());
+    Ok(())
+}
+
+#[test]
+fn continued_chart_still_requires_an_actual_on_surface_branch() -> Result<()> {
+    let a = bilinear(|u, v| Point3::new(u, v, 0.))?;
+    let cut = plane(Point3::new(0., 0.5, 0.), Vec3::Y)?;
+    let mut chart = [-0.125, 0.25, 0.75].map(|u| Point3::new(u, 0.5, 0.));
+    let ends = [chart[0], chart[2]];
+    assert!(patch::resolve(&a, &cut, false, &chart, ends, &P).is_err());
+    let extended = patch::continue_chart(&a, &chart, ends, &P)?;
+    assert!(patch::local_extension(&a, &extended));
+    assert!(!patch::local_extension(
+        &a,
+        &extended.continued(true, -1., &P)?
+    ));
+    let outside = [Point3::new(-0.125, 0.5, 0.), Point3::new(-0.25, 0.5, 0.)];
+    assert!(patch::continue_chart(&a, &outside, outside, &P).is_err());
+    let c = patch::resolve(&extended, &cut, false, &chart, ends, &P)?;
+    assert!(c.eval(c.range().lo).point.distance(ends[0]) < P.solver());
+    chart[1].z += 2. * P.linear();
+    assert!(patch::resolve(&extended, &cut, false, &chart, ends, &P).is_err());
+    Ok(())
+}
+
+#[test]
+fn terminating_saddle_keeps_the_incident_branch_and_true_tip() -> Result<()> {
+    let saddle = bilinear(|u, v| Point3::new(u, 2. * v - 1., u * (2. * v - 1.)))?;
+    let cut = plane(Point3::ORIGIN, Vec3::Z)?;
+    let chart = [0.125, 0.5, 1.].map(|x| Point3::new(x, 0., 0.));
+    let ends = [Point3::ORIGIN, chart[2]];
+    let c = patch::resolve(&saddle, &cut, false, &chart, ends, &P)?;
+    assert!(c.eval(c.range().lo).point.distance(ends[0]) < P.linear());
+    assert!(c.eval(0.5).d1.x.is_sign_positive());
+    assert!(patch::resolve(&saddle, &cut, true, &chart, ends, &P).is_err());
+    let fake = [Point3::new(0.0625, 0., 0.), chart[2]];
+    assert!(patch::resolve(&saddle, &cut, false, &chart, fake, &P).is_err());
+    Ok(())
+}
+
+#[test]
+fn transverse_ring_pair_uses_the_oriented_common_circle() -> Result<()> {
+    let ring = |z| -> Result<Surface> {
+        let f = Frame::from_axis(Point3::new(0., 0., z), Vec3::Z, &P)?;
+        Ok(Surface::Torus(Torus::new(f, 3., 1., &P)?))
+    };
+    let pair = [ring(-0.5)?, ring(0.5)?];
+    let radius = 3. + 3_f64.sqrt() * 0.5;
+    let chart =
+        [-0.125_f64, 0., 0.125].map(|a| Point3::new(radius * a.cos(), radius * a.sin(), 0.));
+    let curve = select_chart(pair.clone(), 1., &chart)?;
+    let r = curve.range();
+    for i in 0..=16 {
+        let q = curve.eval(r.lo + (r.hi - r.lo) * f64::from(i) / 16.);
+        assert!(q.point.z.abs() < P.solver());
+        assert!((q.point.x.hypot(q.point.y) - radius).abs() < P.solver());
+        assert!(q.d1.y.is_sign_positive());
+    }
+    assert!(select_chart(pair, -1., &chart).is_err());
+    Ok(())
+}
+
+#[test]
+fn spindle_pair_solves_both_positive_radial_sheets() -> Result<()> {
+    let spindle = |z| -> Result<Surface> {
+        let f = Frame::from_axis(Point3::new(0., 0., z), Vec3::Z, &P)?;
+        Ok(Surface::Spindle(gensolid_geom::Spindle::new(
+            f, 0.5, 1., &P,
+        )?))
+    };
+    let pair = [spindle(-0.5)?, spindle(0.5)?];
+    let radius = 0.5 + 3_f64.sqrt() * 0.5;
+    let chart =
+        [-0.03125_f64, 0., 0.03125].map(|a| Point3::new(radius * a.cos(), radius * a.sin(), 0.));
+    let curve = select_chart(pair, 1., &chart)?;
+    let r = curve.range();
+    for i in 0..=16 {
+        let q = curve.eval(r.lo + (r.hi - r.lo) * f64::from(i) / 16.);
+        assert!(q.point.z.abs() < P.solver());
+        assert!((q.point.x.hypot(q.point.y) - radius).abs() < P.solver());
+        assert!(q.d1.y.is_sign_positive());
+    }
+    Ok(())
+}
+
+#[test]
+fn finite_spindle_section_selects_height_and_orientation() -> Result<()> {
+    let spindle = gensolid_geom::Spindle::new(Frame::WORLD, 0.5, 1., &P)?;
+    let cylinder = gensolid_geom::Cylinder::new(Frame::WORLD, 1., &P)?;
+    let pair = [Surface::Spindle(spindle), Surface::Cylinder(cylinder)];
+    let chart = [-0.6, -0.3, 0., 0.3, 0.6].map(|u| spindle.eval(u, TAU / 6.).point);
+    let curve = select_chart(pair.clone(), 1., &chart)?;
+    let range = curve.range();
+    for i in 0..=16 {
+        let d = curve.eval(range.lo + (range.hi - range.lo) * f64::from(i) / 16.);
+        assert!((d.point.z - 3_f64.sqrt() * 0.5).abs() < P.solver());
+        assert!((d.point.x.hypot(d.point.y) - 1.).abs() < P.solver());
+        assert!(d.d1.y.is_sign_positive());
+    }
+    assert!(select_chart(pair.clone(), -1., &chart).is_err());
+    let mut wrong = chart;
+    wrong[2].z = -wrong[2].z;
+    assert!(select_chart(pair, 1., &wrong).is_err());
+    Ok(())
+}
+
 fn cone(frame: Frame) -> Result<Surface> {
     Ok(Surface::Cone(Cone::new(frame, 0., FRAC_PI_4, &P)?))
 }
@@ -19,6 +150,53 @@ fn select_chart(pair: [Surface; 2], orientation: f64, chart: &[Point3]) -> Resul
     let first = *chart.first().ok_or_else(unsupported)?;
     let last = *chart.last().ok_or_else(unsupported)?;
     select(pair, orientation, chart, [first, last], &P)
+}
+
+#[test]
+fn parallel_spindle_oval_checks_both_turns_and_surface_order() -> Result<()> {
+    let spindle = Surface::Spindle(gensolid_geom::Spindle::new(Frame::WORLD, 1., 3., &P)?);
+    let frame = Frame::from_axis(Point3::new(5., 0., 0.), Vec3::Z, &P)?;
+    let cylinder = Surface::Cylinder(gensolid_geom::Cylinder::new(frame, 4., &P)?);
+    // At the two turns rho=4. In the middle rho=1, on the far
+    // side of the spurious inner root rho=2 of the squared equation.
+    let half = (5_f64 / 8.).acos();
+    let chart = [-1_f64, -0.5, 0., 0.5, 1.].map(|k| {
+        let (s, c) = (std::f64::consts::PI + k * half).sin_cos();
+        let (x, y) = (5. + 4. * c, 4. * s);
+        let rho = x.hypot(y);
+        let z = ((4. - rho) * (rho + 2.)).max(0.).sqrt();
+        Point3::new(x, y, if k.abs() >= 1. { 0. } else { z })
+    });
+    for (pair, sense) in [
+        ([spindle.clone(), cylinder.clone()], 1.),
+        ([cylinder, spindle], -1.),
+    ] {
+        let curve = select_chart(pair.clone(), sense, &chart)?;
+        assert!(matches!(curve, Curve::QuadricSection(_)));
+        assert!(select_chart(pair, -sense, &chart).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_spindle_full_turn_cannot_switch_height_branches() -> Result<()> {
+    let spindle = Surface::Spindle(gensolid_geom::Spindle::new(Frame::WORLD, 0.5, 1.5, &P)?);
+    let frame = Frame::from_axis(Point3::new(1., 0., 0.), -Vec3::Z, &P)?;
+    let cylinder = Surface::Cylinder(gensolid_geom::Cylinder::new(frame, 0.75, &P)?);
+    let pair = [spindle, cylinder];
+    let mut chart = std::array::from_fn::<_, 9, _>(|j| {
+        let (s, c) = ((j % 8) as f64 * FRAC_PI_4).sin_cos();
+        let (x, y) = (1. + 0.75 * c, 0.75 * s);
+        let rho = x.hypot(y);
+        Point3::new(x, y, ((2. - rho) * (rho + 1.)).sqrt())
+    });
+    assert!(matches!(
+        select_chart(pair.clone(), 1., &chart)?,
+        Curve::QuadricSection(_)
+    ));
+    chart[4].z = -chart[4].z;
+    assert!(select_chart(pair, 1., &chart).is_err());
+    Ok(())
 }
 
 #[test]

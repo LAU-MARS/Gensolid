@@ -23,6 +23,11 @@
 //! For independent fin trims the importer retains both UV curves and requires an
 //! exact spatial lift with a bounded discrepancy. Intersection charts select
 //! branches of the support equations. They are never fitted into edge splines.
+//! On the AutoMate schema, a failing independent spatial carrier may also
+//! receive a same-type replacement within its original tolerance. The importer
+//! retains the original carrier, bounds the replacement over the whole edge
+//! and checks the directed trims and all bodies again before accepting it.
+//! A successful import can therefore include a tolerance-bounded correction.
 //! Passing the public smoke sample does not establish private benchmark coverage.
 
 mod automate;
@@ -34,6 +39,7 @@ mod poles;
 pub mod preview;
 mod preview_schema;
 mod procedural;
+mod reconcile;
 pub mod report;
 mod schema;
 pub mod tokens;

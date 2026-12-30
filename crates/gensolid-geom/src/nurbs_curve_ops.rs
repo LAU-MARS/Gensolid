@@ -165,7 +165,14 @@ impl BCurve {
             elevated.extend(current.into_iter().skip(usize::from(connected)));
         }
         knots.extend(std::iter::repeat_n(range.hi, degree + 1));
-        from_homogeneous(degree, knots, reference, elevated, self.weights().is_some())
+        from_homogeneous(
+            degree,
+            knots,
+            reference,
+            elevated,
+            self.weights().is_some(),
+            |_| None,
+        )
     }
 }
 
@@ -224,6 +231,7 @@ fn from_homogeneous(
     reference: Point3,
     controls: Vec<[f64; 4]>,
     rational: bool,
+    unchanged: impl Fn(usize) -> Option<Point3>,
 ) -> Result<BCurve> {
     if controls
         .iter()
@@ -235,7 +243,11 @@ fn from_homogeneous(
     }
     let points = controls
         .iter()
-        .map(|q| reference + Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]))
+        .enumerate()
+        .map(|(i, q)| {
+            unchanged(i)
+                .unwrap_or_else(|| reference + Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]))
+        })
         .collect();
     let weights = rational.then(|| controls.iter().map(|q| q[3]).collect());
     BCurve::new(degree, knots, points, weights)
@@ -260,7 +272,18 @@ fn insert_one(curve: &BCurve, knot: f64) -> Result<BCurve> {
     out.extend_from_slice(&controls[k - s..]);
     let mut knots = curve.knots().to_vec();
     knots.insert(k + 1, knot);
-    from_homogeneous(p, knots, reference, out, curve.weights().is_some())
+    // Only the blended block needs dehomogenisation. Outside that block
+    // a round-trip through the local origin can lose low bits and open
+    // an otherwise exact seam when two restrictions are spliced.
+    from_homogeneous(p, knots, reference, out, curve.weights().is_some(), |i| {
+        if i <= k - p {
+            Some(curve.points()[i])
+        } else if i > k - s {
+            Some(curve.points()[i - 1])
+        } else {
+            None
+        }
+    })
 }
 
 /// Create a bounded degree-one line with parameter interval `[0, 1]`.

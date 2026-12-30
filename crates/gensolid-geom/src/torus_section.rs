@@ -1,16 +1,19 @@
-//! Regular closed components of a plane cut of a ring torus.
+//! Regular closed components of a plane cut of a ring or spindle torus.
 //!
 //! Take Z along the torus axis, X along the projection of the plane
 //! normal, Y = Z × X. At tube angle v, the torus requires
 //! ρ = R + r cos v, z = r sin v. The plane h x + q z = d then fixes
 //! x, leaving just two roots y = ±sqrt((ρ - x)(ρ + x)).
 
+mod equal_tube;
+mod twin;
+
 use crate::{CurveDerivs, ParamRange, Plane, Torus};
 use gensolid_core::{Error, Precision, Result};
 use gensolid_math::{Interval, Point3, Sign, Vec3};
 use std::f64::consts::TAU;
 
-/// A complete, oriented component of a plane/torus intersection.
+/// An oriented plane/torus section, possibly bounded by tangent limits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TorusSection {
     torus: Torus,
@@ -25,6 +28,16 @@ pub struct TorusSection {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Component {
+    EqualTube(equal_tube::Arm),
+    Twin {
+        range: ParamRange,
+        side: f64,
+    },
+    Band {
+        mid: f64,
+        half: f64,
+        sides: [f64; 2],
+    },
     Pinched {
         side: f64,
         start: f64,
@@ -61,10 +74,120 @@ fn sqrt_interval(q: Interval) -> Interval {
 }
 
 impl TorusSection {
+    /// A regular plane section on the nonnegative-radius spindle sheet.
+    /// Both hρ ± (d - qz) must stay positive between the two turns.
+    pub fn spindle(
+        plane: Plane,
+        spindle: crate::Spindle,
+        seed: Point3,
+        reverse: bool,
+        p: &Precision,
+    ) -> Result<Self> {
+        let bad = || Error::unimplemented("unresolved plane/spindle component");
+        let torus = spindle.meridian;
+        let (major, minor) = torus.radii();
+        let origin = torus.frame().origin();
+        let axis = torus.frame().z();
+        let normal = plane.frame().z();
+        let y_axis = axis.cross(normal).normalized(p.angular()).ok_or_else(bad)?;
+        let x_axis = y_axis.cross(axis).normalized(p.angular()).ok_or_else(bad)?;
+        let horizontal = x_axis.dot(normal);
+        let axial = axis.dot(normal);
+        let height = (plane.frame().origin() - origin).dot(normal);
+        let q = torus.frame().to_local(seed);
+        let v = q.z.atan2(q.x.hypot(q.y) - major);
+        let amplitude = minor * horizontal.hypot(axial);
+        let phase = axial.atan2(horizontal);
+        let range = spindle.meridian_range();
+        let (mut lo, mut hi) = (range.lo, range.hi);
+        let mut sides = [0.; 2];
+        let i = Interval::point;
+        let positive = |x: Interval| (x - i(p.linear())).sign() == Some(Sign::Positive);
+        // Each factor is hR - side*d + A cos(v - side*phase).
+        // Intersect the positive lobes containing the witness. A contact
+        // at a pole has two vanishing factors and is not a regular turn.
+        for side in [-1., 1.] {
+            let c = i(horizontal) * i(major) - i(side) * i(height);
+            if positive(c - i(amplitude)) {
+                continue;
+            }
+            if !positive(c + i(amplitude)) || !positive(i(amplitude) - c) {
+                return Err(bad());
+            }
+            let width = ((side * height - horizontal * major) / amplitude).acos();
+            let center = side * phase + TAU * ((v - side * phase) / TAU).round();
+            let (a, b) = (center - width, center + width);
+            if (i(a) - i(lo)).sign() == Some(Sign::Positive) {
+                lo = a;
+                sides[0] = side;
+            }
+            if (i(hi) - i(b)).sign() == Some(Sign::Positive) {
+                hi = b;
+                sides[1] = side;
+            }
+        }
+        if (i(hi) - i(lo) - i(p.angular())).sign() != Some(Sign::Positive)
+            || sides.iter().any(|&side| i(side).sign() == Some(Sign::Zero))
+            || [lo, hi]
+                .into_iter()
+                .any(|w| !positive(i(major) + i(minor) * i(w.cos())))
+        {
+            return Err(bad());
+        }
+        let section = Self {
+            torus,
+            x_axis,
+            y_axis,
+            height,
+            horizontal,
+            axial,
+            component: Component::Band {
+                mid: lo.midpoint(hi),
+                half: (hi - lo) * 0.5,
+                sides,
+            },
+            orientation: if reverse { -1. } else { 1. },
+        };
+        let check = section.eval(section.parameter(seed));
+        if !seed.is_finite()
+            || !check.point.is_finite()
+            || !check.d1.is_finite()
+            || check.point.distance(seed) > p.linear()
+        {
+            return Err(bad());
+        }
+        Ok(section)
+    }
+
+    // v = mid + half sin(t). At the nearer turn w, divide out cos²(t)
+    // analytically using cos(v)-cos(w) and 1-|sin(t)|=cos²(t)/(1+|sin(t)|).
+    // This leaves a finite positive y/cos(t) even at a turning point.
+    fn band_scale(&self, sine: f64, mid: f64, half: f64, sides: [f64; 2]) -> f64 {
+        let upper = sine.is_sign_positive();
+        let side = sides[usize::from(upper)];
+        let direction = if upper { 1. } else { -1. };
+        let end = mid + direction * half;
+        let v = mid + half * sine;
+        let (r, tube) = self.torus.radii();
+        let phase = side * self.axial.atan2(self.horizontal);
+        let amplitude = tube * self.horizontal.hypot(self.axial);
+        let gap = half * (1. - sine.abs()) * 0.5;
+        let sinc = if gap.to_bits() == 0 {
+            1.
+        } else {
+            gap.sin() / gap
+        };
+        let divided = direction * amplitude * (v.midpoint(end) - phase).sin() * sinc * half
+            / (1. + sine.abs());
+        let other = self.horizontal * (r + tube * v.cos())
+            + side * (self.height - self.axial * tube * v.sin());
+        (divided * other).sqrt() / self.horizontal
+    }
     /// Touching branches have distinct one-sided tangents at the pinch.
     pub fn range(&self) -> ParamRange {
         match self.component {
-            Component::Pinched { range, .. } => range,
+            Component::EqualTube(_) => equal_tube::Arm::RANGE,
+            Component::Pinched { range, .. } | Component::Twin { range, .. } => range,
             _ => ParamRange::FULL_TURN,
         }
     }
@@ -270,7 +393,10 @@ impl TorusSection {
         // N_plane × N_torus = (h y / (ρ r)) dP/dv. On the oval
         // y and dv/dt change sign together so the orientation is global.
         let direction = match component {
-            Component::Pinched { .. } => return Err(ambiguous()),
+            Component::EqualTube(_) => return Err(ambiguous()),
+            Component::Pinched { .. } | Component::Band { .. } | Component::Twin { .. } => {
+                return Err(ambiguous());
+            }
             Component::Separate { root } => root,
             Component::Oval { .. } => 1.,
         };
@@ -300,6 +426,19 @@ impl TorusSection {
         let rho = d.x.hypot(d.y);
         let v = d.z.atan2(rho - self.torus.radii().0);
         let angle = match self.component {
+            Component::EqualTube(_) => {
+                return self.orientation * d.z.atan2((rho - self.torus.radii().0).abs());
+            }
+            Component::Twin { range, .. } => {
+                return range.normalize(
+                    self.orientation * (point - self.torus.frame().origin()).dot(self.y_axis),
+                );
+            }
+            Component::Band { mid, half, sides } => {
+                let sine = ((v - mid) / half).clamp(-1., 1.);
+                let y = (point - self.torus.frame().origin()).dot(self.y_axis);
+                sine.atan2(y / self.band_scale(sine, mid, half, sides))
+            }
             Component::Pinched { start, range, .. } => {
                 let t = ((v - start) * self.orientation).rem_euclid(TAU);
                 let dist = |x: f64| (range.lo - x).max(x - range.hi).max(0.);
@@ -334,6 +473,9 @@ impl TorusSection {
         // The vanishing factor becomes span cos²(t), so y and dy have
         // no square-root singularity at either turning point.
         let (v, dv) = match self.component {
+            Component::EqualTube(arm) => return arm.eval(self, t),
+            Component::Twin { side, .. } => return self.twin_eval(t, side),
+            Component::Band { mid, half, .. } => (mid + half * sin_t, half * cos_t),
             Component::Pinched { start, .. } => (start + angle, 1.),
             Component::Separate { .. } => (angle, 1.),
             Component::Oval { stretch, phase, .. } => {
@@ -353,6 +495,14 @@ impl TorusSection {
         let drho = -z * dv;
         let dx = -self.axial * dz / self.horizontal;
         let (y, dy) = match self.component {
+            Component::EqualTube(arm) => return arm.eval(self, t),
+            Component::Twin { side, .. } => return self.twin_eval(t, side),
+            Component::Band { mid, half, sides } => {
+                let scale = self.band_scale(sin_t, mid, half, sides);
+                let derivative =
+                    half * (x * self.axial * minor * c / self.horizontal - rho * z) / scale;
+                (cos_t * scale, derivative)
+            }
             Component::Pinched { side, scale, .. } => {
                 // hρ - side*(d-qz) = 2r hypot(h,q) sin²(angle/2).
                 let other = self.horizontal * rho + side * (self.height - self.axial * z);

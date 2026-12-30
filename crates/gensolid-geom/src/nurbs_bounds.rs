@@ -175,6 +175,36 @@ pub fn bound_surface(surface: &BSurface, u: ParamRange, v: ParamRange) -> Result
     let (uk, vk) = surface.knots();
     let us = span(uk, p, nu, u)?;
     let vs = span(vk, q, nv, v)?;
+    bound_surface_span(surface, us, vs, u, v)
+}
+
+/// Restrict a specific knot cell. At a repeated knot a zero-width
+/// interval belongs to two spans with possibly different derivatives.
+/// Preserve the caller's choice of side instead of locating it again.
+pub(crate) fn bound_surface_span(
+    surface: &BSurface,
+    us: usize,
+    vs: usize,
+    u: ParamRange,
+    v: ParamRange,
+) -> Result<NurbsBounds> {
+    let (p, q) = surface.degrees();
+    let (nu, nv) = surface.counts();
+    let (uk, vk) = surface.knots();
+    for (k, d, n, i, r) in [(uk, p, nu, us, u), (vk, q, nv, vs, v)] {
+        if i < d
+            || i >= n
+            || k[i] >= k[i + 1]
+            || !r.is_bounded()
+            || r.lo > r.hi
+            || r.lo < k[i]
+            || r.hi > k[i + 1]
+        {
+            return Err(Error::invalid_argument(
+                "invalid cell for bounded spline evaluation",
+            ));
+        }
+    }
     let ids = (us - p..=us)
         .flat_map(|i| (vs - q..=vs).map(move |j| i * nv + j))
         .collect::<Vec<_>>();

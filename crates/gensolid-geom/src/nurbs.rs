@@ -11,6 +11,8 @@ use crate::curve::CurveDerivs;
 use crate::param::ParamRange;
 use crate::surface::SurfaceDerivs;
 
+mod continuation;
+
 /// Index `i` of the knot span `[U_i, U_{i+1})` containing `u`, for `n + 1` control points
 /// of degree `p`. `u` is clamped to the domain `[U_p, U_{n+1}]`.
 pub(crate) fn find_span(n: usize, p: usize, u: f64, knots: &[f64]) -> usize {
@@ -284,7 +286,15 @@ impl BCurve {
         });
         // Evaluate relative to an active control point. This avoids subtracting
         // large translated homogeneous coordinates in the quotient derivative.
-        let reference = self.points[span - p];
+        // At the clamped upper limit the last pole has the only nonzero
+        // value coefficient. Using it as the origin preserves that pole
+        // exactly, even when the other coordinates are much larger.
+        // A one-ulp excursion here can put a UV endpoint off its patch.
+        let reference = if t >= self.knots[n + 1] && self.knots[n + p + 1] <= self.knots[n + 1] {
+            self.points[n]
+        } else {
+            self.points[span - p]
+        };
         let (mut a, mut da) = (Vec3::ZERO, Vec3::ZERO);
         let (mut w, mut dw) = (0.0, 0.0);
         for (k, (&n0, &n1)) in ders[0].iter().zip(&ders[1]).enumerate() {
@@ -395,8 +405,7 @@ impl BSurface {
     }
 
     /// Mark complete periodic axes after checking their whole boundary
-    /// curves. Equal knot bases and rational weights give the same convex
-    /// coefficients on both sides, so the pole bound applies everywhere.
+    /// curves. Bound the change of rational basis as well as the pole gap.
     pub fn with_periods(mut self, u: bool, v: bool, p: &Precision) -> Result<Self> {
         let (ur, vr) = self.ranges();
         for (wrap, axis, range) in [(u, true, ur), (v, false, vr)] {
@@ -405,12 +414,7 @@ impl BSurface {
             }
             let a = self.iso_curve(axis, range.lo)?;
             let b = self.iso_curve(axis, range.hi)?;
-            if (self.weights.is_some() && a.weights() != b.weights())
-                || a.points()
-                    .iter()
-                    .zip(b.points())
-                    .any(|(x, y)| x.distance(*y) > p.linear())
-            {
+            if !matching_seam(&a, &b, p)? {
                 return Err(Error::unimplemented(
                     "periodic surface lacks a verified matching seam",
                 ));
@@ -528,6 +532,45 @@ impl BSurface {
     }
 }
 
+// With identical knot bases the normalized coefficients on side B are
+// those on A multiplied by r_i / mean(r), r_i = wBi / wAi. Their total
+// absolute change is bounded by (max r - min r) / min r. Translate by
+// one pole before applying the triangle inequality. A common rescaling
+// of the weights therefore costs only the interval rounding allowance.
+fn matching_seam(a: &BCurve, b: &BCurve, p: &Precision) -> Result<bool> {
+    use gensolid_math::{Interval as I, Sign};
+    let distance = |x: Point3, y: Point3| {
+        let d = [(x.x, y.x), (x.y, y.y), (x.z, y.z)]
+            .into_iter()
+            .fold(I::point(0.), |d, (x, y)| {
+                d + (I::point(x) - I::point(y)).sqr()
+            });
+        d.hi().sqrt().next_up()
+    };
+    let mut gap = 0f64;
+    let mut radius = 0f64;
+    for (&x, &y) in a.points().iter().zip(b.points()) {
+        gap = gap.max(distance(x, y));
+        radius = radius.max(distance(y, b.points()[0]));
+    }
+    let mut cost = I::point(gap);
+    if let (Some(x), Some(y)) = (a.weights(), b.weights())
+        && x != y
+    {
+        let mut ratios = crate::nurbs_bounds::divide(I::point(y[0]), I::point(x[0]))?;
+        for (&w, &v) in x.iter().zip(y) {
+            ratios = ratios.hull(crate::nurbs_bounds::divide(I::point(v), I::point(w))?);
+        }
+        if ratios.sign() != Some(Sign::Positive) {
+            return Ok(false);
+        }
+        cost = cost
+            + I::point(radius)
+                * crate::nurbs_bounds::divide(I::point(ratios.width()), I::point(ratios.lo()))?;
+    }
+    Ok((I::point(p.linear()) - cost).sign() == Some(Sign::Positive))
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::FRAC_1_SQRT_2;
@@ -604,6 +647,40 @@ mod tests {
             let d1 = c.eval(t).d1;
             prop_assert!((fd - d1).length() <= h * (1.0 + d1.length()));
         }
+    }
+
+    #[test]
+    fn inserting_knots_copies_unaffected_control_points_exactly() -> Result<()> {
+        let q = Precision::DEFAULT.solver();
+        let last = Point3::new(q, q, q);
+        let poles = vec![
+            Point3::new(2., 1., 0.),
+            Point3::new(1., 2., 1.),
+            Point3::ORIGIN,
+            last,
+        ];
+        for weights in [None, Some(vec![3., 1., 2., 1.])] {
+            let c = BCurve::new(2, vec![0., 0., 0., 0.5, 1., 1., 1.], poles.clone(), weights)?;
+            let refined = c.insert_knots(&[0.25, 0.25, 0.25])?;
+            assert_eq!(refined.points()[0], poles[0]);
+            assert_eq!(&refined.points()[5..], &poles[2..]);
+            assert_eq!(c.trim([0.25, 1.])?.points().last(), Some(&last));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clamped_curve_retains_small_upper_endpoint() -> Result<()> {
+        let p = Precision::DEFAULT;
+        let start = Point3::new(1., -1., 0.);
+        let end = Point3::new(p.solver(), -p.solver(), 0.);
+        for weights in [None, Some(vec![3., 2.])] {
+            let c = BCurve::new(1, vec![0., 0., 1., 1.], vec![start, end], weights)?;
+            assert_eq!(c.eval(1.).point, end);
+            assert_eq!(c.eval(0.).point, start);
+            assert_eq!(c.reversed()?.eval(0.).point, end);
+        }
+        Ok(())
     }
 
     #[test]

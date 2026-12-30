@@ -1,7 +1,9 @@
-//! Regular sections of a positive-weight NURBS surface by a plane or quadric.
+//! Regular sections of a positive-weight NURBS surface by a plane, quadric,
+//! ring torus or another positive-weight NURBS surface.
 //! Input UV locations only identify a sequence of implicit-function boxes.
 //! Within each box the intersection is defined by the two support equations.
 mod certificate;
+mod pair;
 
 use crate::{BSurface, CurveDerivs, ParamRange, Surface, SurfaceDerivs};
 use gensolid_core::{Error, Precision, Result};
@@ -18,6 +20,7 @@ fn positive(v: I) -> bool {
 struct Cutter {
     frame: Frame,
     radius: f64,
+    major: Option<f64>,
     slope: f64,
     plane: bool,
     sphere: bool,
@@ -29,11 +32,17 @@ impl Cutter {
             Surface::Cone(s) => (*s.frame(), s.shape().0, s.shape().1.tan()),
             Surface::Cylinder(s) => (*s.frame(), s.radius(), 0.),
             Surface::Sphere(s) => (*s.frame(), s.radius(), 0.),
+            Surface::Torus(s) => (*s.frame(), s.radii().1, 0.),
             _ => return Err(bad()),
         };
         Ok(Self {
             frame,
             radius,
+            major: if let Surface::Torus(s) = surface {
+                Some(s.radii().0)
+            } else {
+                None
+            },
             slope,
             plane: matches!(surface, Surface::Plane(_)),
             sphere: matches!(surface, Surface::Sphere(_)),
@@ -45,6 +54,18 @@ impl Cutter {
         let v = f.to_local(q);
         if self.plane {
             return (v.z, f.z());
+        }
+        if let Some(major) = self.major {
+            // The other factor of the quartic is strictly positive on
+            // a ring torus. Use the meridian equation for stable Newton
+            // refinement, retaining exactly the same sign as the quartic.
+            let rho = v.x.hypot(v.y);
+            let r = rho - major;
+            let radial = (f.x() * v.x + f.y() * v.y) * (r / rho);
+            return (
+                r * r + v.z * v.z - self.radius * self.radius,
+                (radial + f.z() * v.z) * 2.,
+            );
         }
         let r = self.radius + v.z * self.slope;
         let z = if self.sphere { v.z } else { 0. };
@@ -58,6 +79,8 @@ impl Cutter {
         let v = self.frame.to_local(q);
         if self.plane {
             v.z.abs()
+        } else if let Some(major) = self.major {
+            ((v.x.hypot(v.y) - major).hypot(v.z) - self.radius).abs()
         } else if self.sphere {
             (v.length() - self.radius).abs()
         } else {
@@ -185,18 +208,19 @@ impl Graph {
     fn cover(&self, pairs: &[[f64; 2]]) -> Result<Vec<Window>> {
         let [domain, dep] = self.axes(self.patch.ranges());
         let mut result = Vec::new();
+        let mut previous_normal = None;
         let mut budget = 4096usize;
         for pair in pairs.windows(2) {
             let mut stack = vec![(pair[0], pair[1], 0)];
             while let Some(([lo, x], [hi, y], depth)) = stack.pop() {
-                if budget == 0 || depth > 14 || !positive(I::point(hi) - I::point(lo)) {
+                if budget == 0 || depth > 26 || !positive(I::point(hi) - I::point(lo)) {
                     return Err(bad());
                 }
                 budget -= 1;
                 let slack = (x - y)
                     .abs()
                     .max((dep.hi - dep.lo) * ((hi - lo) / (domain.hi - domain.lo)));
-                let w = Window {
+                let mut w = Window {
                     lo,
                     hi,
                     a: (x.min(y) - slack).max(dep.lo),
@@ -205,7 +229,36 @@ impl Graph {
                 if !positive(I::point(w.b) - I::point(w.a)) {
                     return Err(bad());
                 }
-                if self.certify(&w)? {
+                let mut certified = self.certify(&w, &mut previous_normal)?;
+                if !certified && self.cutter.major.is_none() {
+                    // A root can run almost parallel to an isoparameter
+                    // on a very long strip. The full-domain aspect ratio
+                    // needlessly crosses remote knots or other roots.
+                    // Try a bracket scaled to this ruling's derivative.
+                    // Acceptance still requires the full Bernstein test.
+                    let scale = |t, r| {
+                        let s = self.sample(t, r);
+                        let [dt, dr] = self.axes((s.du, s.dv));
+                        let (f, n) = self.cutter.field(s.point);
+                        ((hi - lo) * n.dot(dt).abs() + f.abs() + self.max_distance * n.length())
+                            / n.dot(dr).abs()
+                    };
+                    let local = scale(lo, x).max(scale(hi, y)).max((x - y).abs());
+                    if local.is_finite() && local < slack {
+                        let test = Window {
+                            a: (x.min(y) - local).max(dep.lo),
+                            b: (x.max(y) + local).min(dep.hi),
+                            ..w
+                        };
+                        if positive(I::point(test.b) - I::point(test.a))
+                            && self.certify(&test, &mut previous_normal)?
+                        {
+                            w = test;
+                            certified = true;
+                        }
+                    }
+                }
+                if certified {
                     // Adjacent boxes contain their common parameter seed.
                     // Their union at that t is monotone with the same sign,
                     // so the two certified roots must coincide.
@@ -227,11 +280,19 @@ impl Graph {
 /// A single, bounded, implicitly evaluated intersection branch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchSection {
-    graph: Graph,
-    windows: Vec<Window>,
+    equation: Equation,
     knots: Vec<f64>,
     range: ParamRange,
     reversed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Equation {
+    Scalar {
+        graph: Box<Graph>,
+        windows: Vec<Window>,
+    },
+    Pair(Box<pair::System>),
 }
 
 impl PatchSection {
@@ -385,18 +446,23 @@ impl PatchSection {
             }
         }
         let result = Self {
-            graph,
-            windows,
+            equation: Equation::Scalar {
+                graph: Box::new(graph),
+                windows,
+            },
             range,
             reversed,
             knots,
+        };
+        let Equation::Scalar { graph, .. } = &result.equation else {
+            return Err(bad());
         };
         for (i, t) in [(0, range.lo), (last, range.hi)] {
             let [u, v] = locations[i];
             let q = result.eval(t);
             if !q.point.is_finite()
                 || !q.d1.is_finite()
-                || q.point.distance(result.graph.patch.eval(u, v).point) > p.linear()
+                || q.point.distance(graph.patch.eval(u, v).point) > p.linear()
             {
                 return Err(bad());
             }
@@ -414,8 +480,12 @@ impl PatchSection {
     }
     /// The independent parameter of an on-branch UV point.
     pub fn parameter(&self, u: f64, v: f64) -> f64 {
-        let [mut t, _] = self.graph.axes((u, v));
-        let [d, _] = self.graph.axes(self.graph.patch.ranges());
+        let (mut t, d) = match &self.equation {
+            Equation::Scalar { graph, .. } => {
+                (graph.axes((u, v))[0], graph.axes(graph.patch.ranges())[0])
+            }
+            Equation::Pair(system) => system.parameter(u, v),
+        };
         if d.periodic {
             let w = d.hi - d.lo;
             t = [t, t + w, t - w]
@@ -427,9 +497,19 @@ impl PatchSection {
                 .unwrap_or(t);
         }
         if self.reversed {
-            self.range.lo + (self.range.hi - t)
+            Self::reflected(self.range, t)
         } else {
             t
+        }
+    }
+
+    fn reflected(range: ParamRange, t: f64) -> f64 {
+        if t.to_bits() == range.lo.to_bits() {
+            range.hi
+        } else if t.to_bits() == range.hi.to_bits() {
+            range.lo
+        } else {
+            range.lo + (range.hi - t)
         }
     }
     /// Evaluate by solving the unique certified root and differentiating
@@ -437,25 +517,32 @@ impl PatchSection {
     pub fn eval(&self, t: f64) -> CurveDerivs {
         let t = self.range.normalize(t);
         let x = if self.reversed {
-            self.range.lo + (self.range.hi - t)
+            self.range.normalize(Self::reflected(self.range, t))
         } else {
             t
         };
-        let idx = self
-            .windows
-            .partition_point(|w| w.hi < x)
-            .min(self.windows.len() - 1);
-        let r = self.graph.root(x, self.windows[idx]);
-        let mut q = self.graph.derivative(x, r);
+        let mut q = match &self.equation {
+            Equation::Scalar { graph, windows } => graph.eval(windows, x),
+            Equation::Pair(system) => system.eval(x),
+        };
+        if self.reversed {
+            q.d1 = -q.d1
+        }
+        q
+    }
+}
+
+impl Graph {
+    fn eval(&self, windows: &[Window], x: f64) -> CurveDerivs {
+        let idx = windows.partition_point(|w| w.hi < x).min(windows.len() - 1);
+        let r = self.root(x, windows[idx]);
+        let mut q = self.derivative(x, r);
         // Even a certified real root can fall between representable UVs.
         // GeomStore::eval_curve must reject an unresolved sample instead
         // of treating an off-surface point as a successful evaluation.
-        let residual = self.graph.cutter.distance(q.point);
-        if !residual.is_finite() || residual > self.graph.max_distance {
+        let residual = self.cutter.distance(q.point);
+        if !residual.is_finite() || residual > self.max_distance {
             q.point = Point3::new(f64::NAN, f64::NAN, f64::NAN);
-        }
-        if self.reversed {
-            q.d1 = -q.d1
         }
         q
     }

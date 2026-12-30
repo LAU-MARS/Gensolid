@@ -22,6 +22,96 @@ fn checked(bytes: &[u8]) -> Result<XtImport> {
 }
 
 #[test]
+fn finite_torus_intersection_stays_on_both_original_surfaces() -> Result<()> {
+    let import = checked(include_bytes!("../../../corpus/automate-smoke/56364.x_t"))?;
+    let model = &import.model;
+    let g = model.geom();
+    let p = Precision::DEFAULT;
+    let mut found = false;
+    for id in model.body_edges(import.bodies[0])? {
+        let e = model.edge(id)?;
+        let Some(cid) = e.curve else { continue };
+        let Curve::PatchSection(c) = g.curve(cid)? else {
+            continue;
+        };
+        let mut ring = false;
+        let mut sphere = false;
+        let mut surfaces = Vec::new();
+        for &fin in &e.fins {
+            let face = model.loop_(model.fin(fin)?.owner)?.face;
+            if let Some(sid) = model.face(face)?.surface {
+                sphere |= matches!(g.surface(sid)?, Surface::Sphere(_));
+                ring |= matches!(g.surface(sid)?, Surface::Torus(_));
+                surfaces.push(sid);
+            }
+        }
+        if ring && sphere {
+            found = true;
+            let r = c.range();
+            for i in 0..=64 {
+                let d = c.eval(r.lo + (r.hi - r.lo) * f64::from(i) / 64.);
+                assert!(d.d1.is_finite());
+                for &sid in &surfaces {
+                    assert!(g.project_to_surface(sid, d.point, &p)?.distance <= p.linear());
+                }
+            }
+        }
+    }
+    assert!(found);
+    Ok(())
+}
+
+#[test]
+fn original_automate_parts_pass_after_spatial_and_trim_recovery() -> Result<()> {
+    checked(include_bytes!("../../../corpus/automate-smoke/84284.x_t"))?;
+    for bytes in [
+        &include_bytes!("../../../corpus/automate-smoke/112508.x_t")[..],
+        &include_bytes!("../../../corpus/automate-smoke/140530.x_t")[..],
+    ] {
+        let import = checked(bytes)?;
+        let model = &import.model;
+        let mut paired = 0;
+        for id in model.body_edges(import.bodies[0])? {
+            let edge = model.edge(id)?;
+            let mut traces = 0;
+            for &fin in &edge.fins {
+                if model.fin_geometry(fin)?.is_some() {
+                    traces += 1;
+                }
+            }
+            if traces > 0 {
+                assert_eq!(traces, 2);
+                paired += 1;
+            }
+        }
+        assert!(paired > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn intersection_boundary_requires_one_complete_matching_position() -> Result<()> {
+    let xt = include_str!("../../../corpus/automate-smoke/309195.x_t");
+    let original = "41 1 196 L?.015 ";
+    assert!(xt.contains(original));
+    let one = xt.replacen(original, "41 1 196 B?.015 ", 1);
+    let imported = checked(one.as_bytes())?;
+    let model = &imported.model;
+    let mut found = false;
+    for edge in model.body_edges(imported.bodies[0])? {
+        if let Some(cid) = model.edge(edge)?.curve {
+            found |= matches!(model.geom().curve(cid)?, Curve::TorusSection(_));
+        }
+    }
+    assert!(found);
+    for invalid in ["B??", "B?.025 ", "T?.015 ", "X?.015 "] {
+        let bad = xt.replacen(original, &format!("41 1 196 {invalid}"), 1);
+        assert!(read_bytes(bad.as_bytes(), Precision::DEFAULT).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn independent_trims_keep_both_tubes_and_the_edge_direction() -> Result<()> {
     for (bytes, min_paired, rings) in [
         (

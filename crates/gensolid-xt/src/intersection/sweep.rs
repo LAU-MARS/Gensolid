@@ -3,10 +3,194 @@
 //! portion of the unbounded sweep. The chart only bounds its search domain.
 use super::{dot, patch, unsupported};
 use gensolid_core::{Error, Precision, Result};
-use gensolid_geom::{BCurve, BSurface, Curve, circle_to_bcurve, ellipse_to_bcurve};
+use gensolid_geom::{BCurve, BSurface, Curve, Surface, circle_to_bcurve, ellipse_to_bcurve};
 use gensolid_math::{Interval, Point3, Sign, Vec3};
-use parasolid_core::brep::{BrepId, BrepModel};
+use parasolid_core::brep::{BrepId, BrepModel, CurveKind, SurfaceKind};
 use std::collections::BTreeMap;
+
+pub(super) fn construction_only(model: &BrepModel, id: BrepId) -> bool {
+    let spine = model.surfaces.iter().any(|s| {
+        matches!(s.kind, SurfaceKind::BlendedEdge { spine_curve, start: None, end: None, .. } if spine_curve == id)
+    });
+    spine && !model.edges.iter().any(|e| e.curve == Some(id)) && !indirect_use(model, id)
+}
+
+fn indirect_use(model: &BrepModel, id: BrepId) -> bool {
+    model.half_edges.iter().any(|e| e.curve == Some(id))
+        || model
+            .surfaces
+            .iter()
+            .any(|s| matches!(s.kind,SurfaceKind::Spun{profile,..} if profile==id))
+        || model.curves.iter().any(|c| match c.kind {
+            CurveKind::Trimmed { basis_curve, .. } => basis_curve == id,
+            CurveKind::SurfaceParametric {
+                parameter_curve,
+                original_curve,
+                ..
+            } => parameter_curve == id || original_curve == Some(id),
+            _ => false,
+        })
+}
+
+/// An edge may use a strict subarc of the intersection chart. Retain
+/// only its supported portion if all edge endpoints are on that portion.
+/// No projected or extrapolated point is substituted for a vertex.
+pub(super) fn finite_edge(
+    model: &BrepModel,
+    id: BrepId,
+    pair: &[Surface; 2],
+    orientation: f64,
+    chart: &[Point3],
+    limits: [Point3; 2],
+    p: &Precision,
+) -> Result<Curve> {
+    if indirect_use(model, id)
+        || model
+            .surfaces
+            .iter()
+            .any(|s| matches!(s.kind,SurfaceKind::BlendedEdge{spine_curve,..} if spine_curve==id))
+    {
+        return Err(unsupported());
+    }
+    let curve = spine(pair, orientation, chart, limits, p)?;
+    let Curve::OffsetSection(section) = &curve else {
+        return Err(unsupported());
+    };
+    let mut found = false;
+    for edge in model.edges.iter().filter(|e| e.curve == Some(id)) {
+        found = true;
+        for vertex in [edge.start_vertex, edge.end_vertex] {
+            let id = vertex.ok_or_else(unsupported)?;
+            let v = model
+                .vertices
+                .iter()
+                .find(|v| v.id == id)
+                .ok_or_else(unsupported)?;
+            let q = &model
+                .points
+                .iter()
+                .find(|q| q.id == v.point)
+                .ok_or_else(unsupported)?
+                .position;
+            let q = Point3::new(q.x, q.y, q.z);
+            let t = section.projected_limit(q, true, p)?;
+            if section.eval(t).point.distance(q) > p.solver() {
+                return Err(unsupported());
+            }
+        }
+    }
+    if !found {
+        return Err(unsupported());
+    }
+    Ok(curve)
+}
+
+/// Some section charts use tangent continuations outside the finite
+/// extrusion. Trim the construction path to its support. The original
+/// chart directions and distances are retained for the inverse UV map.
+pub(super) fn spine(
+    pair: &[Surface; 2],
+    orientation: f64,
+    chart: &[Point3],
+    limits: [Point3; 2],
+    p: &Precision,
+) -> Result<Curve> {
+    let (surface, plane, sense) = match pair {
+        [Surface::Offset(s), Surface::Plane(c)] => (s, *c, orientation),
+        [Surface::Plane(c), Surface::Offset(s)] => (s, *c, -orientation),
+        _ => return Err(unsupported()),
+    };
+    if !(2..=4096).contains(&chart.len())
+        || chart[0].distance(limits[0]) > p.solver()
+        || chart[chart.len() - 1].distance(limits[1]) > p.solver()
+    {
+        return Err(unsupported());
+    }
+    let d = surface.direction().ok_or_else(unsupported)?;
+    let range = surface.ranges().0;
+    let endpoints = match (dot(d, plane.frame().z()) * Interval::point(-sense)).sign() {
+        Some(Sign::Positive) => [range.lo, range.hi],
+        Some(Sign::Negative) => [range.hi, range.lo],
+        _ => return Err(unsupported()),
+    };
+    let full = gensolid_geom::OffsetSection::new(surface, plane, endpoints, p)?;
+    let mut points = chart.to_vec();
+    for (index, first, q) in [(0, true, limits[0]), (chart.len() - 1, false, limits[1])] {
+        let t = full.projected_limit(q, first, p)?;
+        points[index] = full.eval(t).point;
+    }
+    let ends = [points[0], points[points.len() - 1]];
+    offset_section(surface, plane, sense, &points, ends, p)
+}
+
+pub(super) fn offset_section(
+    surface: &gensolid_geom::NormalOffset,
+    plane: gensolid_geom::Plane,
+    orientation: f64,
+    chart: &[Point3],
+    limits: [Point3; 2],
+    p: &Precision,
+) -> Result<Curve> {
+    let d = surface.direction().ok_or_else(unsupported)?;
+    // (Su × D) × N = -dot(D,N) * d(section)/du.
+    let sign = match (dot(d, plane.frame().z()) * Interval::point(-orientation)).sign() {
+        Some(Sign::Positive) => 1.,
+        Some(Sign::Negative) => -1.,
+        _ => return Err(unsupported()),
+    };
+    if !(2..=4096).contains(&chart.len())
+        || chart[0].distance(limits[0]) > p.linear()
+        || chart[chart.len() - 1].distance(limits[1]) > p.linear()
+    {
+        return Err(unsupported());
+    }
+    let project = |q: Point3| -> Result<f64> {
+        if !q.is_finite() {
+            return Err(unsupported());
+        }
+        let r = surface.project(q, p)?;
+        if r.distance > p.linear() {
+            return Err(unsupported());
+        }
+        Ok(r.u)
+    };
+    let [a, b] = [project(limits[0])?, project(limits[1])?];
+    let section = gensolid_geom::OffsetSection::new(surface, plane, [a, b], p)?;
+    let mut previous = None;
+    for (j, &q) in chart.iter().enumerate() {
+        let u = if j == 0 {
+            a
+        } else if j + 1 == chart.len() {
+            b
+        } else {
+            project(q)?
+        };
+        let t = sign * u;
+        if let Some(last) = previous
+            && (Interval::point(t) - Interval::point(last)).sign() != Some(Sign::Positive)
+        {
+            return Err(unsupported());
+        }
+        previous = Some(t);
+        let x = section.eval(t);
+        if !x.point.is_finite()
+            || !x.d1.is_finite()
+            || !q.is_finite()
+            || x.point.distance(q) > p.linear()
+        {
+            return Err(unsupported());
+        }
+    }
+    for (t, q) in [section.range().lo, section.range().hi]
+        .into_iter()
+        .zip(limits)
+    {
+        if section.eval(t).point.distance(q) > p.linear() {
+            return Err(unsupported());
+        }
+    }
+    Ok(Curve::OffsetSection(Box::new(section)))
+}
 
 pub(super) fn resolve(
     model: &BrepModel,
@@ -119,11 +303,50 @@ fn strip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gensolid_geom::{Plane, Surface};
+    use gensolid_geom::Plane;
     use gensolid_math::Frame;
     use proptest::prelude::*;
 
     const P: Precision = Precision::DEFAULT;
+
+    #[test]
+    fn section_rejects_off_tangent_limits_and_outside_interior_points() -> Result<()> {
+        let c = BCurve::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![
+                Point3::ORIGIN,
+                Point3::new(0.5, 0., 0.),
+                Point3::new(1., 1., 0.),
+            ],
+            None,
+        )?;
+        let s = gensolid_geom::NormalOffset::swept(c, Vec3::Z, 0.125, &P)?;
+        let plane = Plane::new(Frame::WORLD);
+        let real = gensolid_geom::OffsetSection::new(&s, plane, [1., 0.], &P)?;
+        let pair = [Surface::Offset(Box::new(s)), Surface::Plane(plane)];
+        let (a, b) = (real.eval(-1.), real.eval(0.));
+        let first = a.point - a.d1 * 0.25;
+        let last = b.point + b.d1 * 0.25;
+        let middle = real.eval(-0.5).point;
+        let section = spine(&pair, 1., &[first, middle, last], [first, last], &P)?;
+        assert!(section.eval(section.range().lo).point.distance(a.point) < P.solver());
+        assert!(section.eval(section.range().hi).point.distance(b.point) < P.solver());
+        let bad = first + Vec3::Z * P.linear();
+        assert!(spine(&pair, 1., &[bad, middle, last], [bad, last], &P).is_err());
+        let outside = b.point + b.d1 * 0.125;
+        assert!(
+            spine(
+                &pair,
+                1.,
+                &[first, middle, outside, last],
+                [first, last],
+                &P
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn transverse_plane_section_keeps_orientation_and_checks_both_limits() -> Result<()> {

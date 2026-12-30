@@ -79,7 +79,8 @@ impl Graph {
 
     /// F has opposite signs on the lower and upper boundaries and
     /// dF/dr has one strict sign on the whole (possibly multi-span) box.
-    pub(super) fn certify(&self, w: &Window) -> Result<bool> {
+    pub(super) fn certify(&self, w: &Window, previous_normal: &mut Option<[I; 3]>) -> Result<bool> {
+        let mut normals = None::<[I; 3]>;
         let [kt, kr] = self.axes(self.patch.knots());
         let [dt, dr] = self.axes(self.patch.degrees());
         let [nt, nr] = self.axes(self.patch.counts());
@@ -114,7 +115,17 @@ impl Graph {
                 covered = true;
                 for (k, &r) in rs.iter().enumerate() {
                     let net = self.net(t, r)?;
-                    if !regular(&net)? {
+                    if self.cutter.major.is_some() {
+                        // A single valid quartic root per ruling does not
+                        // exclude a fold between two individually regular
+                        // cells. Bound the normal cone on both sides of
+                        // each knot, including knots at window boundaries.
+                        let n = normal_bounds(&net)?;
+                        normals = Some(match normals {
+                            None => n,
+                            Some(h) => std::array::from_fn(|k| h[k].hull(n[k])),
+                        });
+                    } else if !regular(&net)? {
                         return Ok(false);
                     }
                     let coeff = self.cutter.residual(&net)?;
@@ -133,6 +144,15 @@ impl Graph {
                 }
             }
         }
+        if let Some(n) = normals {
+            let agrees = |b: [I; 3]| {
+                (n[0] * b[0] + n[1] * b[1] + n[2] * b[2]).sign() == Some(Sign::Positive)
+            };
+            if !agrees(n) || !previous_normal.is_none_or(agrees) {
+                return Ok(false);
+            }
+            *previous_normal = Some(n);
+        }
         Ok(covered)
     }
 }
@@ -145,6 +165,12 @@ fn regular(net: &Net) -> Result<bool> {
     if net[0].len() == 2 && ruled_regular(net)? {
         return Ok(true);
     }
+    Ok(normal_bounds(net)?
+        .into_iter()
+        .any(|v| matches!(v.sign(), Some(Sign::Positive | Sign::Negative))))
+}
+
+fn normal_bounds(net: &Net) -> Result<[I; 3]> {
     let first = net[0][0];
     let mut hull = [I::point(0.); 3];
     for k in 0..3 {
@@ -172,12 +198,7 @@ fn regular(net: &Net) -> Result<bool> {
             }
         }
     }
-    Ok([(0, 1), (1, 2), (2, 0)].into_iter().any(|(i, j)| {
-        matches!(
-            (dt[i] * dr[j] - dt[j] * dr[i]).sign(),
-            Some(Sign::Positive | Sign::Negative)
-        )
-    }))
+    Ok([(1, 2), (2, 0), (0, 1)].map(|(i, j)| dt[i] * dr[j] - dt[j] * dr[i]))
 }
 
 // On a rational ruled patch, the transverse tangent points from one
@@ -255,6 +276,9 @@ impl Cutter {
                 .map(|row| row.iter().map(|v| v[2]).collect())
                 .collect());
         }
+        if let Some(major) = self.major {
+            return torus_residual(h, major);
+        }
         let (n, m) = (h.len() - 1, h[0].len() - 1);
         let mut result = vec![vec![I::point(0.); 2 * m + 1]; 2 * n + 1];
         for (i, row) in h.iter().enumerate() {
@@ -282,4 +306,63 @@ impl Cutter {
         }
         Ok(result)
     }
+}
+
+// With homogeneous coordinates (X,Y,Z,W), form
+// H = X² + Y² + Z² + (R²-r²)W², A = 2R X W, B = 2R Y W.
+// The quartic H²-A²-B² is the original equation times a positive
+// denominator and a factor bounded below by R²-r². This argument is
+// restricted to ring tori. Keep Bernstein coefficients multiplied by
+// their binomials across both products so only the final step divides.
+fn torus_residual(h: &Net, major: f64) -> Result<Vec<Vec<I>>> {
+    let (n, m) = (h.len() - 1, h[0].len() - 1);
+    let zero = I::point(0.);
+    let mut quad = vec![vec![[zero; 3]; 2 * m + 1]; 2 * n + 1];
+    let r = I::point(major);
+    let scaled = h
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(j, x)| {
+                    let weight = I::point(binomial(n, i) * binomial(m, j));
+                    x.map(|q| q * weight)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    for (i, row) in scaled.iter().enumerate() {
+        for (j, x) in row.iter().enumerate() {
+            for (k, line) in scaled.iter().enumerate() {
+                for (l, y) in line.iter().enumerate() {
+                    let q = &mut quad[i + k][j + l];
+                    q[0] = q[0] + x[0] * y[0] + x[1] * y[1] + x[2] * y[2] + r.sqr() * x[4] * y[4]
+                        - x[3] * y[3];
+                    q[1] = q[1] + (r + r) * x[0] * y[4];
+                    q[2] = q[2] + (r + r) * x[1] * y[4];
+                }
+            }
+        }
+    }
+    let mut out = vec![vec![zero; 4 * m + 1]; 4 * n + 1];
+    for (i, row) in quad.iter().enumerate() {
+        for (j, x) in row.iter().enumerate() {
+            for (k, line) in quad.iter().enumerate() {
+                for (l, y) in line.iter().enumerate() {
+                    let v = &mut out[i + k][j + l];
+                    *v = *v + x[0] * y[0] - x[1] * y[1] - x[2] * y[2];
+                }
+            }
+        }
+    }
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, x) in row.iter_mut().enumerate() {
+            *x = divide(*x, I::point(binomial(4 * n, i) * binomial(4 * m, j)))?;
+            if !x.lo().is_finite() || !x.hi().is_finite() {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(out)
 }

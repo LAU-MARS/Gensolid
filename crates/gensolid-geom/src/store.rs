@@ -151,8 +151,10 @@ impl GeomStore {
             Surface::Cone(s) => s.eval(u, v),
             Surface::Sphere(s) => s.eval(u, v),
             Surface::Torus(s) => s.eval(u, v),
+            Surface::Spindle(s) => s.eval(u, v),
             Surface::BSurface(s) => s.eval(u, v),
             Surface::RollingBall(s) => s.eval(u, v),
+            Surface::Offset(s) => s.eval(u, v),
             Surface::Swept(s) => {
                 let c = self.eval_curve(s.profile, u)?;
                 SurfaceDerivs {
@@ -207,8 +209,21 @@ impl GeomStore {
         };
         match curve {
             Curve::Line(c) => exact(c.closest_param(p)),
+            Curve::Ray(r) => exact(r.range().normalize(r.line().closest_param(p))),
             Curve::Circle(c) => exact(c.closest_param(p)),
-            Curve::PatchSection(_) | Curve::PairedTrace(_) => {
+            Curve::OffsetSection(c) => {
+                if let Some(t) = c.graph_parameter(p, false)
+                    && let Ok(candidate) = exact(t)
+                    && candidate.distance <= precision.solver()
+                {
+                    return Ok(CurveProjection {
+                        kind: ProjectionKind::NumericalCandidate,
+                        ..candidate
+                    });
+                }
+                project::closest_on_spline(|t| c.eval(t), c.range(), c.knots(), p, precision)
+            }
+            Curve::PatchSection(_) | Curve::PairedTrace(_) | Curve::BlendSection(_) => {
                 let range = curve.range();
                 for t in [range.lo, range.hi] {
                     let candidate = exact(t)?;
@@ -301,6 +316,7 @@ impl GeomStore {
         }
         match surface {
             Surface::RollingBall(s) => s.project(p, precision),
+            Surface::Offset(s) => s.project(p, precision),
             Surface::BSurface(s) => project::closest_on_spline_patch(s, p, precision),
             Surface::Swept(s) => {
                 // For fixed u the optimal v is exact, so only the profile projected onto
@@ -317,22 +333,28 @@ impl GeomStore {
                         d1: flatten(c.d1),
                     }
                 };
-                let projection = match curve {
-                    Curve::Line(line) => {
-                        let tangent = flatten(line.direction());
-                        let speed = tangent.length();
-                        if speed <= precision.angular() {
-                            return Err(Error::degenerate(
-                                "sweep profile is parallel to its direction",
-                            ));
-                        }
-                        let u = (p - line.origin()).dot(tangent) / tangent.length_squared();
-                        return result(
-                            u,
-                            (p - curve.eval(u).point).dot(d),
-                            ProjectionKind::Analytic,
-                        );
+                let linear = match curve {
+                    Curve::Line(l) => Some(l),
+                    Curve::Ray(r) => Some(r.line()),
+                    _ => None,
+                };
+                if let Some(line) = linear {
+                    let tangent = flatten(line.direction());
+                    let speed = tangent.length();
+                    if speed <= precision.angular() {
+                        return Err(Error::degenerate(
+                            "sweep profile is parallel to its direction",
+                        ));
                     }
+                    let u = range
+                        .normalize((p - line.origin()).dot(tangent) / tangent.length_squared());
+                    return result(
+                        u,
+                        (p - curve.eval(u).point).dot(d),
+                        ProjectionKind::Analytic,
+                    );
+                }
+                let projection = match curve {
                     Curve::BCurve(c) => {
                         project::closest_on_spline(flat, range, c.knots(), target, precision)?
                     }
@@ -375,6 +397,20 @@ impl GeomStore {
                     }
                 };
                 let projection = match curve {
+                    Curve::Ray(ray) => {
+                        // A rotation preserves the distance to any axis point.
+                        // Relative to the projection of the endpoint, a point
+                        // at arc length d has distance at least d - rho.
+                        // Beyond 2*(distance_to_query + rho) even the endpoint
+                        // is closer. This bound also covers a nonzero pole gap.
+                        let end = ray.end();
+                        let (v, h) = half_plane(ray.line().eval(end).point);
+                        let distance = target.distance(Point3::new(0., h, 0.));
+                        let span = 2. * (distance + v.length() + precision.linear());
+                        let other = end + ray.direction() * span;
+                        let search = ParamRange::bounded(end.min(other), end.max(other));
+                        project::closest_on_curve(planar, search, target, precision)?
+                    }
                     Curve::BCurve(c) => {
                         project::closest_on_spline(planar, range, c.knots(), target, precision)?
                     }

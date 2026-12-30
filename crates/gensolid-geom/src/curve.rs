@@ -65,6 +65,47 @@ impl Line {
     }
 }
 
+/// A half-line retaining the parameter of its supporting line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ray {
+    line: Line,
+    end: f64,
+    increasing: bool,
+}
+impl Ray {
+    /// Keep the parameters above the endpoint if increasing, below otherwise.
+    pub fn new(line: Line, end: f64, increasing: bool) -> Result<Self> {
+        if !end.is_finite() || !line.eval(end).point.is_finite() {
+            return Err(Error::invalid_argument("nonfinite ray endpoint"));
+        }
+        Ok(Self {
+            line,
+            end,
+            increasing,
+        })
+    }
+    /// Unrestricted support.
+    pub const fn line(&self) -> &Line {
+        &self.line
+    }
+    /// Parameter at the finite endpoint.
+    pub const fn end(&self) -> f64 {
+        self.end
+    }
+    /// Sign of parameter change from the endpoint into the ray.
+    pub const fn direction(&self) -> f64 {
+        if self.increasing { 1. } else { -1. }
+    }
+    /// Domain in the original parameter.
+    pub const fn range(&self) -> ParamRange {
+        if self.increasing {
+            ParamRange::bounded(self.end, f64::INFINITY)
+        } else {
+            ParamRange::bounded(f64::NEG_INFINITY, self.end)
+        }
+    }
+}
+
 /// Circle in the `x`-`y` plane of `frame`, centred on its origin; `t` is the angle from `x`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Circle {
@@ -162,16 +203,52 @@ impl Ellipse {
     }
 }
 
+/// An arc of a circle or ellipse parametrized by its original angle.
+/// Angles may cross the zero meridian without being reduced modulo a turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConicArc {
+    ellipse: Ellipse,
+    range: ParamRange,
+}
+
+impl ConicArc {
+    /// Restrict an ellipse to a nondegenerate, increasing angular span.
+    pub fn new(ellipse: Ellipse, [lo, hi]: [f64; 2], p: &Precision) -> Result<Self> {
+        use gensolid_math::{Interval, Sign};
+        let span = Interval::point(hi) - Interval::point(lo);
+        if !lo.is_finite()
+            || !hi.is_finite()
+            || (span - Interval::point(p.angular())).sign() != Some(Sign::Positive)
+            || (Interval::point(TAU) - span).sign() != Some(Sign::Positive)
+        {
+            return Err(Error::invalid_argument("invalid conic arc limits"));
+        }
+        Ok(Self {
+            ellipse,
+            range: ParamRange::bounded(lo, hi),
+        })
+    }
+
+    /// Underlying, unbounded-in-angle ellipse.
+    pub const fn ellipse(&self) -> &Ellipse {
+        &self.ellipse
+    }
+}
+
 /// Every curve class of the kernel.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Curve {
     /// Infinite line.
     Line(Line),
+    /// Half-line in the underlying line parameter.
+    Ray(Ray),
     /// Full circle.
     Circle(Circle),
     /// Full ellipse.
     Ellipse(Ellipse),
+    /// Circle or ellipse restricted to a finite angle interval.
+    ConicArc(ConicArc),
     /// NURBS curve.
     BCurve(BCurve),
     /// One regular periodic branch of a cylinder/cylinder intersection.
@@ -186,7 +263,11 @@ pub enum Curve {
     QuadricSection(Box<crate::QuadricSection>),
     /// Contact curve of a rolling-ball blend on its support.
     BlendContact(Box<crate::BlendContact>),
-    /// Regular graph of a NURBS patch cut by a plane or quadric.
+    /// Certified transverse section of a rolling-ball blend.
+    BlendSection(Box<crate::BlendSection>),
+    /// Plane cut through a regular offset extrusion.
+    OffsetSection(Box<crate::OffsetSection>),
+    /// Regular graph of a NURBS patch cut by a plane, quadric or ring torus.
     PatchSection(Box<crate::PatchSection>),
 }
 
@@ -195,13 +276,18 @@ impl Curve {
     pub fn range(&self) -> ParamRange {
         match self {
             Self::Line(_) => ParamRange::UNBOUNDED,
+            Self::Ray(r) => r.range(),
+            Self::ConicArc(c) => c.range,
             Self::TorusSection(c) => c.range(),
-            Self::Circle(_) | Self::Ellipse(_) | Self::BlendContact(_) => ParamRange::FULL_TURN,
+            Self::Circle(_) | Self::Ellipse(_) => ParamRange::FULL_TURN,
+            Self::BlendContact(c) => c.range(),
             Self::CylinderSection(c) => c.range(),
             Self::BCurve(c) => c.range(),
             Self::SurfaceTrace(c) => c.range(),
             Self::PairedTrace(c) => c.range(),
             Self::QuadricSection(c) => c.range(),
+            Self::BlendSection(c) => c.range(),
+            Self::OffsetSection(c) => c.range(),
             Self::PatchSection(c) => c.range(),
         }
     }
@@ -210,8 +296,10 @@ impl Curve {
     pub fn eval(&self, t: f64) -> CurveDerivs {
         match self {
             Self::Line(c) => c.eval(t),
+            Self::Ray(r) => r.line.eval(r.range().normalize(t)),
             Self::Circle(c) => c.eval(t),
             Self::Ellipse(c) => c.eval(t),
+            Self::ConicArc(c) => c.ellipse.eval(c.range.normalize(t)),
             Self::BCurve(c) => c.eval(t),
             Self::CylinderSection(c) => c.eval(t),
             Self::TorusSection(c) => c.eval(t),
@@ -219,6 +307,8 @@ impl Curve {
             Self::PairedTrace(c) => c.eval(t),
             Self::QuadricSection(c) => c.eval(t),
             Self::BlendContact(c) => c.eval(t),
+            Self::BlendSection(c) => c.eval(t),
+            Self::OffsetSection(c) => c.eval(t),
             Self::PatchSection(c) => c.eval(t),
         }
     }
@@ -228,6 +318,8 @@ impl Curve {
         match self {
             Self::BCurve(c) => Some(c.knots()),
             Self::PatchSection(c) => Some(c.knots()),
+            Self::BlendSection(c) => Some(c.knots()),
+            Self::OffsetSection(c) => Some(c.knots()),
             Self::SurfaceTrace(c) => Some(c.parameter_curve().knots()),
             Self::PairedTrace(c) => Some(c.knots()),
             _ => None,
