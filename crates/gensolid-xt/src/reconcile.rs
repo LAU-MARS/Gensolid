@@ -12,6 +12,7 @@ use gensolid_topo::{BodyId, EdgeId, EntityRef, Model, VertexId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 mod adjust;
 mod certify;
+mod pivot;
 #[cfg(test)]
 mod tests;
 
@@ -284,16 +285,30 @@ fn propose(model: &Model, id: EdgeId, adjust_poles: bool) -> Result<(Curve, Para
     }
     let mut slabs = Slabs::default();
     const SEEDS: i32 = 32;
+    let pivot = c.eval(r.lo.midpoint(r.hi)).point;
+    let mut sites = Vec::new();
     for i in 0..=SEEDS {
         let t = if i == SEEDS {
             r.hi
         } else {
             r.lo + (r.hi - r.lo) * f64::from(i) / f64::from(SEEDS)
         };
-        slabs.add(c.eval(t).point, &sides, model)?;
+        let q = c.eval(t).point;
+        let start = slabs.0.len();
+        slabs.add(q, &sides, model)?;
+        if matches!(c, Curve::Circle(_) | Curve::Ellipse(_)) {
+            sites.push((q - pivot, start..slabs.0.len()));
+        }
     }
-    let shift = slabs.translation(radius)?;
-    Ok((translated(c, shift, r, radius, p)?, r))
+    match slabs.translation(radius) {
+        Ok(shift) => Ok((translated(c, shift, r, radius, p)?, r)),
+        Err(_) if !sites.is_empty() => {
+            let candidate = pivot::propose(c, pivot, &slabs, &sites, radius, p)?;
+            pivot::check(c, &candidate, r, radius)?;
+            Ok((candidate, r))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 // Unwrap a possible seam crossing, then require each endpoint to remain
@@ -386,6 +401,8 @@ pub(crate) fn try_reconcile(
                     (m.geom().curve(old)?, m.geom().curve(cid)?)
                 {
                     check_line(a, b, after, radius)?;
+                } else if matches!(m.geom().curve(old)?, Curve::Circle(_) | Curve::Ellipse(_)) {
+                    pivot::check(m.geom().curve(old)?, m.geom().curve(cid)?, after, radius)?;
                 }
                 for sid in supports(m, id)? {
                     certify::whole(m.geom(), cid, after, sid, radius, m.precision())?;

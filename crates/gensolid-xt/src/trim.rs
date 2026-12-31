@@ -218,6 +218,21 @@ fn check_section(
         // A coincident trim can mean either a full turn or a zero span.
         return Err(ambiguous());
     }
+    // The offset solver certifies the sole directed edge itself, including
+    // the transmitted trim limits. Its finite graph has no periodic
+    // continuation, even when the parent intersection chart is closed.
+    if let Curve::PatchSection(s) = curve
+        && s.is_offset()
+    {
+        let r = s.range();
+        for (t, q) in [(r.lo, ends[0]), (r.hi, ends[1])] {
+            let point = store.eval_curve(id, t)?.point;
+            if !point.is_finite() || point.distance(q) > p.linear() {
+                return Err(ambiguous());
+            }
+        }
+        return Ok(());
+    }
     let start = parameter(chart[0])?;
     let period = curve.range().period();
     let offset = |q| -> Result<f64> {

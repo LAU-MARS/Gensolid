@@ -92,6 +92,28 @@ fn surface(g: &GeomStore, s: &Surface) -> Result<[f64; 5]> {
             let (a, b) = curve(g.curve(s.profile)?)?;
             Ok([a, 1., b, 0., 0.])
         }
+        Surface::Spun(s) => {
+            // S(u,v) = O + R(v)(C(u) - O). One angular derivative is
+            // a cross product with the unit axis. Bound the lever arm
+            // by convexity for a positive-weight spline profile.
+            let profile = g.curve(s.profile)?;
+            let (speed, bend) = curve(profile)?;
+            let reach = match profile {
+                Curve::BCurve(c) => c
+                    .points()
+                    .iter()
+                    .map(|&q| norm(q, s.axis_origin))
+                    .fold(0., f64::max),
+                Curve::Circle(c) => {
+                    (norm(c.frame().origin(), s.axis_origin) + c.radius()).next_up()
+                }
+                Curve::Ellipse(e) => {
+                    (norm(e.frame().origin(), s.axis_origin) + e.radii().0).next_up()
+                }
+                _ => return Err(unresolved()),
+            };
+            Ok([speed, reach, bend, speed, reach])
+        }
         _ => Err(unresolved()),
     }
 }
@@ -119,8 +141,9 @@ fn lift_bound(
                 q.v = v.normalize(q.v);
             }
         }
-        Surface::Swept(s) => {
-            if let Curve::BCurve(c) = g.curve(s.profile)? {
+        Surface::Swept(gensolid_geom::Swept { profile, .. })
+        | Surface::Spun(gensolid_geom::Spun { profile, .. }) => {
+            if let Curve::BCurve(c) = g.curve(*profile)? {
                 a.u = c.range().normalize(a.u);
                 b.u = c.range().normalize(b.u);
             }
@@ -141,7 +164,7 @@ fn lift_bound(
     ) {
         du = angle(a.u, b.u)?;
     }
-    if matches!(s, Surface::Torus(_)) {
+    if matches!(s, Surface::Torus(_) | Surface::Spun(_)) {
         dv = angle(a.v, b.v)?;
     }
     if let Surface::Cone(c) = s {
@@ -155,8 +178,9 @@ fn lift_bound(
             let (p, q) = bs.degrees();
             crosses(u, p, a.u, b.u) || crosses(v, q, a.v, b.v)
         }
-        Surface::Swept(s) => {
-            matches!(g.curve(s.profile)?,Curve::BCurve(bc) if crosses(bc.knots(),bc.degree(),a.u,b.u))
+        Surface::Swept(gensolid_geom::Swept { profile, .. })
+        | Surface::Spun(gensolid_geom::Spun { profile, .. }) => {
+            matches!(g.curve(*profile)?,Curve::BCurve(bc) if crosses(bc.knots(),bc.degree(),a.u,b.u))
         }
         _ => false,
     };
@@ -187,7 +211,10 @@ pub(super) fn whole(
     let witness = |t: f64, near: Option<(SurfaceProjection, SurfaceProjection)>| {
         let point = c.eval(t).point;
         let q = if let Some((a, b)) = near
-            && matches!(s, Surface::BSurface(_) | Surface::Swept(_))
+            && matches!(
+                s,
+                Surface::BSurface(_) | Surface::Swept(_) | Surface::Spun(_)
+            )
             && let Some(candidate) = witness_near(g, sid, point, a, b, p)
             && candidate.distance < radius
         {

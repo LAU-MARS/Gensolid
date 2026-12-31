@@ -1,7 +1,7 @@
 //! Certify a single implicit root on every ruling of a parameter box.
 //! Blossom evaluation restricts one knot cell to a tensor Bernstein net.
 //! All weights are positive. Clearing their denominator preserves signs.
-use super::{Cutter, Graph, Window};
+use super::{Cutter, Graph, Sheet, Window};
 use crate::nurbs_bounds::divide;
 use gensolid_core::{Error, Result};
 use gensolid_math::{Interval as I, Sign};
@@ -54,16 +54,19 @@ fn restrict(input: &[Homogeneous], knots: &[f64], span: Span) -> Result<Vec<Homo
 
 impl Graph {
     fn net(&self, t: Span, r: Span) -> Result<Net> {
-        let [pt, pr] = self.axes(self.patch.degrees());
-        let [kt, kr] = self.axes(self.patch.knots());
-        let n = self.patch.counts().1;
+        let Sheet::Spline(patch) = &self.patch else {
+            return Err(bad());
+        };
+        let [pt, pr] = self.axes(patch.degrees());
+        let [kt, kr] = self.axes(patch.knots());
+        let n = patch.counts().1;
         let mut rows = Vec::new();
         for i in t.index - pt..=t.index {
             let mut line = Vec::new();
             for j in r.index - pr..=r.index {
                 let id = if self.u_first { i * n + j } else { j * n + i };
-                let w = self.patch.weights().map_or(1., |ws| ws[id]);
-                line.push(self.cutter.local(self.patch.points()[id], w));
+                let w = patch.weights().map_or(1., |ws| ws[id]);
+                line.push(self.cutter.local(patch.points()[id], w));
             }
             rows.push(restrict(&line, kr, r)?);
         }
@@ -80,10 +83,14 @@ impl Graph {
     /// F has opposite signs on the lower and upper boundaries and
     /// dF/dr has one strict sign on the whole (possibly multi-span) box.
     pub(super) fn certify(&self, w: &Window, previous_normal: &mut Option<[I; 3]>) -> Result<bool> {
+        let patch = match &self.patch {
+            Sheet::Offset(s) => return Ok(self.certify_offset(s, w).is_ok_and(|v| v)),
+            Sheet::Spline(patch) => patch,
+        };
         let mut normals = None::<[I; 3]>;
-        let [kt, kr] = self.axes(self.patch.knots());
-        let [dt, dr] = self.axes(self.patch.degrees());
-        let [nt, nr] = self.axes(self.patch.counts());
+        let [kt, kr] = self.axes(patch.knots());
+        let [dt, dr] = self.axes(patch.degrees());
+        let [nt, nr] = self.axes(patch.counts());
         let [domain, _] = self.axes(self.patch.ranges());
         let segments = |k: &[f64], degree: usize, count: usize, lo: f64, hi: f64| {
             let first = k

@@ -492,13 +492,31 @@ fn prepare_with_supports(
         // use the periodic path when one lift establishes a complete turn.
         let ring = edge.start_vertex == edge.end_vertex
             && (edge.start_vertex.is_none() || lift::has_full_circle(&sides, &surfaces, p));
-        let (curve, range) = lift::align::resolve(&mut sides, &surfaces, ring, tol, p)?;
-        // A point can lie anywhere on the infinite carrier and still pass
-        // a projection check. Test the actual source limits as well.
         let mut limits = [edge.start_vertex, edge.end_vertex];
         if negative(lookup(&index.fins, *a)?.sense)? {
             limits.reverse();
         }
+        let (curve, range) = match limits {
+            [Some(start), Some(end)] if start != end => {
+                let ball = |id| -> Result<_> {
+                    let v = lookup(&index.vertices, id)?;
+                    Ok((
+                        *lookup(&index.points, v.point)?,
+                        v.tolerance.unwrap_or(p.default_local()),
+                    ))
+                };
+                lift::align::resolve_open(
+                    &mut sides,
+                    &surfaces,
+                    [ball(start)?, ball(end)?],
+                    tol,
+                    p,
+                )?
+            }
+            _ => lift::align::resolve(&mut sides, &surfaces, ring, tol, p)?,
+        };
+        // A point can lie anywhere on the infinite carrier and still pass
+        // a projection check. Test the actual source limits as well.
         match limits {
             [Some(_), Some(_)] => {
                 for (k, vertex) in limits.into_iter().flatten().enumerate() {

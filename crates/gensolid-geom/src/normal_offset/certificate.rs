@@ -6,6 +6,7 @@ use crate::nurbs_bounds::divide;
 use gensolid_core::{Precision, Result};
 use gensolid_math::{Interval as I, Sign};
 mod joins;
+mod local;
 pub(super) mod plane;
 type V = [I; 3];
 type H = [I; 4];
@@ -122,6 +123,14 @@ impl Net {
     // once. Subdividing these nets avoids dependency growth from using
     // the same interval parameter at every de Boor layer.
     fn extract(&mut self, g: &Grid<'_>, span: [usize; 2]) -> Result<()> {
+        self.restrict(
+            g,
+            span,
+            std::array::from_fn(|i| [g.knots[i][span[i]], g.knots[i][span[i] + 1]]),
+        )
+    }
+
+    fn restrict(&mut self, g: &Grid<'_>, span: [usize; 2], limits: [[f64; 2]; 2]) -> Result<()> {
         for (axis, s) in span.into_iter().enumerate() {
             let k = g.knots[axis];
             let d = self.degree[axis];
@@ -135,7 +144,7 @@ impl Net {
                 };
                 let row: Vec<_> = (0..=d).map(|i| self.poles[index(i)]).collect();
                 for i in 0..=d {
-                    self.poles[index(i)] = joins::blossom(&row, k, s, [k[s], k[s + 1]], i)?;
+                    self.poles[index(i)] = joins::blossom(&row, k, s, limits[axis], i)?;
                 }
             }
         }

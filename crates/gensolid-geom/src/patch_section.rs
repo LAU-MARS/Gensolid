@@ -3,9 +3,10 @@
 //! Input UV locations only identify a sequence of implicit-function boxes.
 //! Within each box the intersection is defined by the two support equations.
 mod certificate;
+mod offset;
 mod pair;
 
-use crate::{BSurface, CurveDerivs, ParamRange, Surface, SurfaceDerivs};
+use crate::{BSurface, CurveDerivs, NormalOffset, ParamRange, Surface, SurfaceDerivs};
 use gensolid_core::{Error, Precision, Result};
 use gensolid_math::{Frame, Interval as I, Point3, Sign, Vec3};
 
@@ -99,8 +100,30 @@ struct Window {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum Sheet {
+    Spline(BSurface),
+    Offset(Box<NormalOffset>),
+}
+
+impl Sheet {
+    fn ranges(&self) -> (ParamRange, ParamRange) {
+        match self {
+            Self::Spline(s) => s.ranges(),
+            Self::Offset(s) => s.ranges(),
+        }
+    }
+
+    fn eval(&self, u: f64, v: f64) -> SurfaceDerivs {
+        match self {
+            Self::Spline(s) => s.eval(u, v),
+            Self::Offset(s) => s.eval(u, v),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Graph {
-    patch: BSurface,
+    patch: Sheet,
     cutter: Cutter,
     u_first: bool,
     positive: bool,
@@ -180,8 +203,11 @@ impl Graph {
         if !domain.periodic {
             return Ok(());
         }
+        let Sheet::Spline(base) = &self.patch else {
+            return Err(bad());
+        };
         let open = Self {
-            patch: self.patch.clone().with_periods(false, false, p)?,
+            patch: Sheet::Spline(base.clone().with_periods(false, false, p)?),
             ..*self
         };
         for seam in [domain.lo, domain.hi] {
@@ -217,9 +243,19 @@ impl Graph {
                     return Err(bad());
                 }
                 budget -= 1;
-                let slack = (x - y)
+                let mut slack = (x - y)
                     .abs()
                     .max((dep.hi - dep.lo) * ((hi - lo) / (domain.hi - domain.lo)));
+                if matches!(self.patch, Sheet::Offset(_)) {
+                    // A winding longitudinal parameter can be much faster
+                    // than a transverse one. Propose comparable physical
+                    // widths, keeping the bracket inside both boundaries.
+                    let s = self.sample(lo, x);
+                    let [dt, dr] = self.axes((s.du, s.dv));
+                    let room = (x.min(y) - dep.lo).min(dep.hi - x.max(y));
+                    let width = (hi - lo) * dt.length() / dr.length();
+                    slack = slack.max(width.min(room));
+                }
                 let mut w = Window {
                     lo,
                     hi,
@@ -339,7 +375,7 @@ impl PatchSection {
         let first = du.total_cmp(&dv).is_gt();
         for u_first in [first, !first] {
             let graph = Graph {
-                patch: patch.clone(),
+                patch: Sheet::Spline(patch.clone()),
                 cutter,
                 u_first,
                 positive: true,

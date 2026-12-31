@@ -5,7 +5,7 @@
 //! the preconditioned map x -> x - M F(t,x) takes its interior into
 //! itself and contracts in a weighted max norm.  Newton iterates only
 //! propose boxes and evaluate already certified branches.
-use super::{Equation, PatchSection, bad, positive};
+use super::{Equation, PatchSection, Sheet, bad, positive};
 use crate::{BSurface, CurveDerivs, ParamRange, SurfaceDerivs, nurbs_bounds::bound_surface};
 use gensolid_core::{Precision, Result};
 use gensolid_math::{Interval as I, Point3, Sign, Vec3};
@@ -114,8 +114,8 @@ struct Slab {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct System {
-    a: BSurface,
-    b: BSurface,
+    pub(super) a: Sheet,
+    b: Sheet,
     u_first: bool,
     slabs: Vec<Slab>,
     precision: Precision,
@@ -212,7 +212,11 @@ impl System {
     fn residual(&self, n: Node) -> Result<Bounds> {
         let [r, u, v] = n.x.map(I::point);
         let [a, b] = self.axes(I::point(n.t), r);
-        let point = |patch: &BSurface, a: I, b: I| -> Result<Bounds> {
+        let point = |sheet: &Sheet, a: I, b: I| -> Result<Bounds> {
+            let patch = match sheet {
+                Sheet::Offset(s) => return Ok(s.enclose(a, b)?.point),
+                Sheet::Spline(s) => s,
+            };
             if patch.degrees() == (1, 2) {
                 let (ku, kv) = patch.knots();
                 let (nu, nv) = patch.counts();
@@ -228,10 +232,14 @@ impl System {
         Ok(std::array::from_fn(|i| x[i] - y[i]))
     }
     fn jacobian(&self, t: I, x: Bounds) -> Result<BoundsAtSlab> {
+        let derivatives = |sheet: &Sheet, u, v| match sheet {
+            Sheet::Spline(s) => partials(s, u, v),
+            Sheet::Offset(s) => s.enclose(u, v).map(|b| [b.du, b.dv]),
+        };
         let [a, b] = self.axes(t, x[0]);
-        let [du, dv] = partials(&self.a, a, b)?;
+        let [du, dv] = derivatives(&self.a, a, b)?;
         let [dt, dr] = self.axes(du, dv);
-        let [u, v] = partials(&self.b, x[1], x[2])?;
+        let [u, v] = derivatives(&self.b, x[1], x[2])?;
         Ok(BoundsAtSlab {
             dt,
             j: [dr, u.map(|e| -e), v.map(|e| -e)],
@@ -332,7 +340,11 @@ impl System {
     }
     fn cover(&mut self, nodes: &[Node]) -> Result<()> {
         let domains = self.domains().map(|r| I::point(r.lo).hull(I::point(r.hi)));
-        let mut budget = 512usize;
+        let mut budget = if matches!(self.a, Sheet::Offset(_)) {
+            4096usize
+        } else {
+            512usize
+        };
         for pair in nodes.windows(2) {
             let mut stack = vec![(pair[0], pair[1], 0)];
             while let Some((left, right, depth)) = stack.pop() {
@@ -406,6 +418,10 @@ impl PatchSection {
                 }
             }
         }
+        Self::sheets(Sheet::Spline(a.clone()), Sheet::Spline(b.clone()), uvst, p)
+    }
+
+    pub(super) fn sheets(a: Sheet, b: Sheet, uvst: &[[f64; 4]], p: &Precision) -> Result<Self> {
         let last = uvst.len() - 1;
         let (u, v) = a.ranges();
         let du = (uvst[last][0] - uvst[0][0]).abs() / (u.hi - u.lo);

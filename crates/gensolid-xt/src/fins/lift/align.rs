@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 pub(super) const MISMATCH: &str = "XT fin parameter correspondence exceeds edge tolerance";
 pub(super) const UNRESOLVED: &str = "cannot bound XT fin parameter correspondence";
 
+mod overlap;
+pub(in crate::fins) use overlap::resolve_open;
+
 pub(in crate::fins) fn resolve(
     sides: &mut [Side; 2],
     surfaces: &BTreeMap<BrepId, Support>,
@@ -17,6 +20,16 @@ pub(in crate::fins) fn resolve(
     tol: f64,
     p: &Precision,
 ) -> Result<(Curve, ParamRange)> {
+    let tol = reconcile(sides, surfaces, tol, p)?;
+    solve(sides, surfaces, ring, tol, p)
+}
+
+fn reconcile(
+    sides: &mut [Side; 2],
+    surfaces: &BTreeMap<BrepId, Support>,
+    tol: f64,
+    p: &Precision,
+) -> Result<f64> {
     let mut tol = tol;
     for side in &mut *sides {
         let cost = super::reconcile_domain(lookup(surfaces, side.surface)?, &mut side.uv, p)?;
@@ -27,6 +40,16 @@ pub(in crate::fins) fn resolve(
             }
         }
     }
+    Ok(tol)
+}
+
+fn solve(
+    sides: &mut [Side; 2],
+    surfaces: &BTreeMap<BrepId, Support>,
+    ring: bool,
+    tol: f64,
+    p: &Precision,
+) -> Result<(Curve, ParamRange)> {
     let err = match carrier(sides, surfaces, ring, tol, p) {
         Err(e) if matches!(e.message(), MISMATCH | UNRESOLVED) => e,
         other => return other,

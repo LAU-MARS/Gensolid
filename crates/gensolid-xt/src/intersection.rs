@@ -3,6 +3,7 @@
 //! See XT Format Reference, INTERSECTION / CHART / LIMIT, pp. 42–45.
 
 mod conic;
+mod offset;
 mod patch;
 mod quadric;
 mod spin;
@@ -118,6 +119,24 @@ pub(crate) fn with_supports(
     let (a, sa) = carrier(surfaces[0])?;
     let (b, sb) = carrier(surfaces[1])?;
     let pair = [a, b];
+    if matches!(
+        &pair,
+        [
+            Surface::Offset(_),
+            Surface::Cylinder(_) | Surface::Offset(_)
+        ] | [Surface::Cylinder(_), Surface::Offset(_)]
+    ) && !sweeps.values().any(|&(profile, _)| profile == id)
+    {
+        return offset::edge(
+            model,
+            geometry,
+            &pair,
+            sa * sb,
+            &points,
+            endpoints,
+            precision,
+        );
+    }
     if let [Surface::Offset(s), Surface::Plane(_)] | [Surface::Plane(_), Surface::Offset(s)] = &pair
         && s.direction().is_some()
         && !sweeps.values().any(|&(profile, _)| profile == id)
