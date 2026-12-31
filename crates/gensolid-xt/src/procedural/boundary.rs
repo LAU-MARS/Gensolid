@@ -81,7 +81,7 @@ pub(crate) fn contact(
         surface_by_id(source, surfaces[0])?,
         surface_by_id(source, surfaces[1])?,
     ];
-    // An explicit section cuts the blend itself. Only elliptic and plane-cone spines
+    // An explicit section cuts the blend itself. Only analytic spines
     // are resolved here, without recursively following adjacent blends.
     for index in 0..2 {
         if matches!(bounds[index].kind, SurfaceKind::BlendedEdge { .. })
@@ -112,14 +112,32 @@ pub(crate) fn contact(
                         surface_by_id(source, pair[0])?,
                         surface_by_id(source, pair[1])?,
                     ];
-                    if !matches!(
-                        (&l.kind, &r.kind),
-                        (SurfaceKind::Plane { .. }, SurfaceKind::Cone { .. })
-                            | (SurfaceKind::Cone { .. }, SurfaceKind::Plane { .. })
-                    ) {
+                    let extrusion = match (&l.kind, &r.kind) {
+                        (
+                            SurfaceKind::Offset { basis_surface, .. },
+                            SurfaceKind::Cylinder { .. },
+                        )
+                        | (
+                            SurfaceKind::Cylinder { .. },
+                            SurfaceKind::Offset { basis_surface, .. },
+                        ) => sweeps.contains_key(basis_surface),
+                        _ => false,
+                    };
+                    if !extrusion
+                        && !matches!(
+                            (&l.kind, &r.kind),
+                            (SurfaceKind::Plane { .. }, SurfaceKind::Cone { .. })
+                                | (SurfaceKind::Cone { .. }, SurfaceKind::Plane { .. })
+                                | (SurfaceKind::Cylinder { .. }, SurfaceKind::Cylinder { .. })
+                        )
+                    {
                         continue;
                     }
-                    crate::intersection::resolve(source, spine_curve, p)?
+                    if extrusion {
+                        crate::intersection::with_sweeps(source, spine_curve, sweeps, p)?
+                    } else {
+                        crate::intersection::resolve(source, spine_curve, p)?
+                    }
                 }
                 _ => continue,
             };

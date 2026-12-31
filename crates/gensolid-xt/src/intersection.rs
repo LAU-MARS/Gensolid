@@ -114,7 +114,7 @@ pub(crate) fn with_supports(
         limit(end_points, points.last())?,
     ];
     if surfaces.iter().any(|s| sweeps.contains_key(s)) {
-        return sweep::resolve(model, sweeps, *surfaces, &points, endpoints, precision);
+        return sweep::resolve(model, id, sweeps, *surfaces, &points, endpoints, precision);
     }
     let (a, sa) = carrier(surfaces[0])?;
     let (b, sb) = carrier(surfaces[1])?;
@@ -340,6 +340,17 @@ fn direct(
                 CylinderSection::terminated(*x, *y, seed, limits, reverse, p)
             })?;
             vec![Curve::CylinderSection(Box::new(section))]
+        }
+        (Surface::Plane(plane), Surface::Cylinder(cylinder))
+        | (Surface::Cylinder(cylinder), Surface::Plane(plane)) => {
+            match intersect_surfaces(a, b, p) {
+                Ok(IntersectionSet::Curves(c)) => c,
+                Err(e) if e.code() == gensolid_core::ErrorCode::Unsupported => {
+                    vec![conic::cylinder_arc(plane, cylinder, limits, p).map_err(|_| e)?]
+                }
+                Err(e) => return Err(e),
+                _ => return Err(unsupported()),
+            }
         }
         (Surface::Plane(plane), Surface::Cone(cone))
         | (Surface::Cone(cone), Surface::Plane(plane)) => {

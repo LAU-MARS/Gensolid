@@ -324,6 +324,7 @@ pub struct PatchSection {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Equation {
+    Extrusion(Box<crate::normal_offset::CylinderSpine>),
     Scalar {
         graph: Box<Graph>,
         windows: Vec<Window>,
@@ -517,6 +518,7 @@ impl PatchSection {
     /// The independent parameter of an on-branch UV point.
     pub fn parameter(&self, u: f64, v: f64) -> f64 {
         let (mut t, d) = match &self.equation {
+            Equation::Extrusion(c) => return c.sign * u,
             Equation::Scalar { graph, .. } => {
                 (graph.axes((u, v))[0], graph.axes(graph.patch.ranges())[0])
             }
@@ -558,6 +560,7 @@ impl PatchSection {
             t
         };
         let mut q = match &self.equation {
+            Equation::Extrusion(c) => c.eval(x).0,
             Equation::Scalar { graph, windows } => graph.eval(windows, x),
             Equation::Pair(system) => system.eval(x),
         };

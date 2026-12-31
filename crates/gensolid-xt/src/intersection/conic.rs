@@ -1,11 +1,14 @@
-//! Finite plane cuts of a cone, including hyperbolic and parabolic arcs.
+//! Finite plane cuts of cylinders and cones, including hyperbolic and parabolic arcs.
 //! Project the unit circle of cone generators from the apex onto the plane
 //! in homogeneous coordinates. This is a rational quadratic, without fitting.
 
 use super::{dot, unsupported};
 use gensolid_core::{Precision, Result};
-use gensolid_geom::{BCurve, Cone, Curve, Plane};
-use gensolid_math::{Frame, Interval, Point3, Vec3};
+use gensolid_geom::{BCurve, Cone, Curve, Cylinder, Plane};
+use gensolid_math::{Frame, Interval, Point3, Sign, Vec3};
+
+#[cfg(test)]
+mod finite_tests;
 
 fn component(q: Point3, o: Point3, axis: Vec3) -> Interval {
     let k = Interval::point;
@@ -15,6 +18,97 @@ fn component(q: Point3, o: Point3, axis: Vec3) -> Interval {
 fn apex(cone: &Cone) -> Point3 {
     let (r, angle) = cone.shape();
     cone.frame().origin() - cone.frame().z() * (r / angle.tan())
+}
+
+/// For a nearly axial cut the complete ellipse may exceed the size box.
+/// Solve at the two finite axial coordinates and lift a rational circular
+/// minor arc along generators. Never construct the distant ellipse centre.
+pub(super) fn cylinder_arc(
+    plane: &Plane,
+    cylinder: &Cylinder,
+    limits: [Point3; 2],
+    p: &Precision,
+) -> Result<Curve> {
+    let f = cylinder.frame();
+    let (o, axis, r) = (f.origin(), f.z(), cylinder.radius());
+    let (q, n) = (plane.frame().origin(), plane.frame().z());
+    let k = Interval::point;
+    let d = dot(axis, n);
+    if (d.sqr() - k(p.angular()).sqr()).sign() != Some(Sign::Positive)
+        || (k(r).sqr() - d.sqr() * k(p.size()).sqr()).sign() != Some(Sign::Positive)
+    {
+        return Err(unsupported());
+    }
+    let den = axis.dot(n);
+    let x = (n - axis * den)
+        .normalized(p.angular())
+        .ok_or_else(unsupported)?;
+    let y = axis.cross(x);
+    let height = (q - o).dot(n);
+    let end = |tip: Point3| -> Result<(Vec3, f64)> {
+        let t = (tip - o).dot(axis);
+        let u = (height - t * den) / x.dot(n);
+        if (k(r).sqr() - k(u).sqr()).sign() != Some(Sign::Positive) {
+            return Err(unsupported());
+        }
+        let side = match component(tip, o, y).sign() {
+            Some(Sign::Positive) => 1.,
+            Some(Sign::Negative) => -1.,
+            _ => return Err(unsupported()),
+        };
+        let radial = x * u + y * (side * (r * r - u * u).sqrt());
+        if (o + radial + axis * t).distance(tip) > p.linear() {
+            return Err(unsupported());
+        }
+        Ok((radial, t))
+    };
+    let (a, s) = end(limits[0])?;
+    let (b, t) = end(limits[1])?;
+    let w = (a + b).length() / (2. * r);
+    if !w.is_finite() || (k(w) - k(p.angular())).sign() != Some(Sign::Positive) {
+        return Err(unsupported());
+    }
+    // The middle pole is the chord midpoint divided by cos²(half-angle)
+    // in the radial plane. Lift just its displacement from the chord.
+    // Computing sin² from the chord avoids cancellation before dividing
+    // by n.axis, which can be only marginally above angular precision.
+    let mid = (a + b) * (0.5 / (w * w));
+    let sin2 = (a - b).length_squared() / (4. * r * r);
+    let h = (s + t) * 0.5 - mid.dot(n) * sin2 / den;
+    let points = [o + a + axis * s, o + mid + axis * h, o + b + axis * t];
+    let weights = [1., w, 1.];
+    // Exclude axial turning points. The derivative numerator of a
+    // positive rational quadratic is a positive combination of pairwise
+    // control differences, so strict axial order proves injectivity.
+    let order = component(points[2], points[0], axis).sign();
+    let side = component(points[0], o, y).sign();
+    if !matches!(order, Some(Sign::Positive | Sign::Negative))
+        || !matches!(side, Some(Sign::Positive | Sign::Negative))
+        || component(points[1], points[0], axis).sign() != order
+        || component(points[2], points[1], axis).sign() != order
+    {
+        return Err(unsupported());
+    }
+    // Positive weights put the whole segment inside the control hull.
+    for point in points {
+        let residual = component(point, q, n);
+        if !point.is_finite()
+            || component(point, o, y).sign() != side
+            || [point.x, point.y, point.z]
+                .iter()
+                .any(|a| a.abs() > p.size() * 0.5)
+            || !(residual.lo() >= -p.solver() && residual.hi() <= p.solver())
+        {
+            return Err(unsupported());
+        }
+    }
+    certify_profile(f, r, 0., &points, &weights, p)?;
+    Ok(Curve::BCurve(BCurve::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        points.into(),
+        Some(weights.into()),
+    )?))
 }
 
 // Congruent, parallel double cones have identical quadratic terms. Their
@@ -99,13 +193,23 @@ pub(super) fn section(
     )?))
 }
 
-// Bound the cone equation on the entire rational segment. Its homogeneous
-// numerator X²+Y²-R² has degree four. Positive Bernstein bases and weights
-// bound the absolute distance to the cone by max|coefficient|/(min W min R).
 fn certify(cone: &Cone, points: &[Point3; 3], weights: &[f64; 3], p: &Precision) -> Result<()> {
-    let f = cone.frame();
-    let o = f.origin();
     let (radius, angle) = cone.shape();
+    certify_profile(cone.frame(), radius, angle.tan(), points, weights, p)
+}
+
+// Bound the cylinder or cone equation on the entire rational segment.
+// Its homogeneous numerator X²+Y²-R² has degree four. Positive Bernstein
+// bases and weights bound radial error by max|coefficient|/(min W min R).
+fn certify_profile(
+    f: &Frame,
+    radius: f64,
+    slope: f64,
+    points: &[Point3; 3],
+    weights: &[f64; 3],
+    p: &Precision,
+) -> Result<()> {
+    let o = f.origin();
     let k = Interval::point;
     let controls: [[Interval; 3]; 3] = std::array::from_fn(|i| {
         let q = points[i];
@@ -113,7 +217,7 @@ fn certify(cone: &Cone, points: &[Point3; 3], weights: &[f64; 3], p: &Precision)
         [
             component(q, o, f.x()) * weight,
             component(q, o, f.y()) * weight,
-            (k(radius) + component(q, o, f.z()) * k(angle.tan())) * weight,
+            (k(radius) + component(q, o, f.z()) * k(slope)) * weight,
         ]
     });
     let min_r = controls

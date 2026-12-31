@@ -8,6 +8,8 @@ use gensolid_math::{Interval, Point3, Sign, Vec3};
 use parasolid_core::brep::{BrepId, BrepModel, CurveKind, SurfaceKind};
 use std::collections::BTreeMap;
 
+mod planar;
+
 pub(super) fn construction_only(model: &BrepModel, id: BrepId) -> bool {
     let spine = model.surfaces.iter().any(|s| {
         matches!(s.kind, SurfaceKind::BlendedEdge { spine_curve, start: None, end: None, .. } if spine_curve == id)
@@ -194,6 +196,7 @@ pub(super) fn offset_section(
 
 pub(super) fn resolve(
     model: &BrepModel,
+    id: BrepId,
     sweeps: &BTreeMap<BrepId, (BrepId, Vec3)>,
     surfaces: [BrepId; 2],
     chart: &[Point3],
@@ -239,7 +242,19 @@ pub(super) fn resolve(
         _ => return Err(unsupported()),
     };
     let sheet = strip(&spline, d, chart, limits, p)?;
-    patch::resolve(&sheet, &cut, reverse, chart, limits, p)
+    match patch::resolve(&sheet, &cut, reverse, chart, limits, p) {
+        Err(e) if e.code() == gensolid_core::ErrorCode::Unimplemented => {
+            if let Surface::Plane(plane) = cut
+                && !sweeps.values().any(|&(c, _)| c == id)
+                && let Ok(edge) = planar::edge(model, id, &spline, p)
+                && let Ok(c) = edge.section(d, plane, reverse, chart, limits, p)
+            {
+                return Ok(Curve::BCurve(c));
+            }
+            Err(e)
+        }
+        other => other,
+    }
 }
 
 fn strip(

@@ -24,7 +24,9 @@
 //! exact spatial lift with a bounded discrepancy. Intersection charts select
 //! branches of the support equations. They are never fitted into edge splines.
 //! On the AutoMate schema, a failing independent spatial carrier may also
-//! receive a same-type replacement within its original tolerance. The importer
+//! receive a replacement within its original tolerance. After same-type
+//! repairs fail, a short circular trim may expose a cubic B-spline to
+//! downstream users instead of a circle. The importer
 //! retains the original carrier, bounds the replacement over the whole edge
 //! and checks the directed trims and all bodies again before accepting it.
 //! A successful import can therefore include a tolerance-bounded correction.

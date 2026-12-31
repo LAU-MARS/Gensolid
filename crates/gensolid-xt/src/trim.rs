@@ -13,17 +13,44 @@ pub(crate) struct Limits {
     full_period: bool,
 }
 
+/// The resulting BCurve alone does not retain intersection provenance.
+/// Keep the stronger ambiguity check local to directed section trims.
+pub(crate) enum Trim {
+    Ordinary(Limits),
+    Section(Limits),
+}
+
+impl Trim {
+    pub(crate) fn check(&self, model: &Model, edge: &Edge, p: &Precision) -> Result<()> {
+        match self {
+            Self::Ordinary(limits) => limits.check(model, edge, p),
+            Self::Section(limits) => limits.check_vertices(model, edge, p, true),
+        }
+    }
+}
+
 impl Limits {
     /// Projection onto the whole basis cannot tell two complementary arcs
     /// apart. Compare endpoints in increasing kernel parameter order.
     pub(crate) fn check(&self, model: &Model, edge: &Edge, p: &Precision) -> Result<()> {
+        self.check_vertices(model, edge, p, false)
+    }
+
+    fn check_vertices(
+        &self,
+        model: &Model,
+        edge: &Edge,
+        p: &Precision,
+        from_section: bool,
+    ) -> Result<()> {
         match (edge.start, edge.end) {
             (Some(a), Some(b)) => {
                 let section = edge
                     .curve
                     .map(|id| model.geom().curve(id))
                     .transpose()?
-                    .is_some_and(is_section);
+                    .is_some_and(is_section)
+                    || from_section;
                 for (k, id) in [a, b].into_iter().enumerate() {
                     let v = model.vertex(id)?;
                     let radius = effective_tolerance(v.tolerance, p)
@@ -52,7 +79,7 @@ pub(crate) fn carrier(
     basis_sense: Sense,
     section: Option<&CurveKind>,
     p: &Precision,
-) -> Result<(Curve, Limits)> {
+) -> Result<(Curve, Trim)> {
     let basis = store.curve(base_id)?;
     let CurveKind::Trimmed {
         start_parameter: a,
@@ -86,7 +113,7 @@ pub(crate) fn carrier(
         end_points,
         ..
     }) = section
-        && is_section(basis)
+        && (is_section(basis) || finite_conic(basis))
     {
         let direction = if basis_sense == Sense::Positive {
             Sign::Positive
@@ -100,12 +127,29 @@ pub(crate) fn carrier(
             .map(|points| points.first().map(|q| Point3::new(q.x, q.y, q.z)));
         let chart = [a.ok_or_else(ambiguous)?, b.ok_or_else(ambiguous)?];
         check_section(store, base_id, chart, ends, p)?;
+        // Finite intersections of quadrics have a rational Bezier
+        // parameter, independent of the scalar interval in the XT chart.
+        // Restrict the certified branch only after checking its direction.
+        let carrier = if let Curve::BCurve(c) = basis {
+            let [a, b] = ends.map(|q| store.project_to_curve(base_id, q, p));
+            let restricted = Curve::BCurve(c.trim([a?.param, b?.param])?);
+            let r = restricted.range();
+            for (t, q) in [(r.lo, ends[0]), (r.hi, ends[1])] {
+                let point = restricted.eval(t).point;
+                if !point.is_finite() || point.distance(q) > p.linear() {
+                    return Err(ambiguous());
+                }
+            }
+            restricted
+        } else {
+            basis.clone()
+        };
         return Ok((
-            basis.clone(),
-            Limits {
+            carrier,
+            Trim::Section(Limits {
                 ends,
                 full_period: false,
-            },
+            }),
         ));
     }
     let turn = Interval::point(std::f64::consts::TAU);
@@ -156,7 +200,12 @@ pub(crate) fn carrier(
     let full_period = carrier.range().periodic
         && (span - turn + angular).sign() == Some(Sign::Positive)
         && first.distance(last) <= p.linear();
-    Ok((carrier, Limits { ends, full_period }))
+    Ok((carrier, Trim::Ordinary(Limits { ends, full_period })))
+}
+
+fn finite_conic(c: &Curve) -> bool {
+    matches!(c, Curve::BCurve(b)
+        if b.degree() == 2 && b.points().len() == 3 && b.weights().is_some() && !c.range().periodic)
 }
 
 fn is_section(c: &Curve) -> bool {
@@ -200,6 +249,7 @@ fn check_section(
             // The contact orientation was selected with all XT witnesses.
             // Its native parameter is that of the supporting spine.
             Curve::BlendContact(c) => c.parameter(point),
+            Curve::BCurve(_) if finite_conic(curve) => store.project_to_curve(id, point, p)?.param,
             Curve::PatchSection(_) | Curve::BlendSection(_) | Curve::OffsetSection(_) => {
                 store.project_to_curve(id, point, p)?.param
             }

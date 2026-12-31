@@ -7,6 +7,8 @@ use super::{Contact, Path, Radial, RollingBall, Spine, Support};
 use crate::{CurveDerivs, Ellipse, ParamRange, Surface};
 use gensolid_core::{Error, Precision, Result};
 use gensolid_math::{Frame, Interval as I, Point3, Sign, Vec3};
+mod tangent;
+use tangent::Solution;
 
 fn bad() -> Error {
     Error::unimplemented("no certified transverse rolling-ball section")
@@ -56,6 +58,7 @@ fn reciprocal(k: I) -> I {
 // same chart as the centre, including for a swapped implicit graph.
 #[derive(Clone, Debug, PartialEq)]
 enum Chart {
+    Extrusion(Box<super::extrusion::Blend>),
     Ellipse {
         spine: Ellipse,
         contacts: [Contact; 2],
@@ -81,11 +84,19 @@ impl Chart {
                 }
                 Ok((angle * 0.5).tan())
             }
-            Self::Conic { .. } => Ok(u),
+            Self::Conic { .. } | Self::Extrusion(_) => Ok(u),
         }
     }
     fn sample(&self, s: f64) -> Motion<Point3, Vec3> {
         match self {
+            Self::Extrusion(blend) => {
+                let (c, contacts) = blend.eval(blend.range.normalize(s));
+                Motion {
+                    center: c.point,
+                    velocity: c.d1,
+                    contacts,
+                }
+            }
             Self::Conic { spine, contacts } => {
                 let c = spine.eval(s);
                 Motion {
@@ -123,6 +134,34 @@ impl Chart {
         let one = i(1.);
         let relative = |a: Point3, b: Point3| sub(vector(a.to_vec()), vector(b.to_vec()));
         match self {
+            Self::Extrusion(blend) => {
+                if s.lo() < blend.range.lo || s.hi() > blend.range.hi {
+                    return None;
+                }
+                let m = blend.spine.bounds(s, &blend.precision).ok()?;
+                let cyl = blend.spine.cylinder;
+                let f = cyl.frame();
+                let x = vector(f.x());
+                let y = vector(f.y());
+                let factor = i(-blend.offset.signum()) * reciprocal(i(cyl.radius()));
+                let radial = |v| scale(add(scale(x, dot(v, x)), scale(y, dot(v, y))), factor);
+                let inv = reciprocal(i(blend.offset.abs()));
+                let mut contacts = [
+                    (scale(m.radius, inv), scale(m.change, inv)),
+                    (
+                        radial(sub(m.center, vector(f.origin().to_vec()))),
+                        radial(m.velocity),
+                    ),
+                ];
+                if !blend.cylinder_second {
+                    contacts.reverse();
+                }
+                Some(Motion {
+                    center: sub(m.center, vector(origin.to_vec())),
+                    velocity: m.velocity,
+                    contacts,
+                })
+            }
             Self::Ellipse {
                 spine,
                 contacts,
@@ -374,8 +413,7 @@ struct Window {
 /// blend and a plane or cylinder. Subdivision stores only root brackets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlendSection {
-    graph: Graph,
-    windows: Vec<Window>,
+    solution: Solution,
     knots: Vec<f64>,
     range: ParamRange,
     direction: f64,
@@ -394,8 +432,15 @@ impl BlendSection {
         if !(2..=4096).contains(&points.len()) || !points[0].is_finite() {
             return Err(bad());
         }
+        if let Spine::Crossing { curve, contacts } = &ball.spine
+            && let Path::Cross(c) = curve.as_ref()
+            && let Surface::Plane(plane) = cut
+        {
+            return tangent::section(ball, c, contacts, *plane, points, p);
+        }
         let origin = ball.project(points[0], p)?.u;
         let chart = match &ball.spine {
+            Spine::Extrusion(blend) => Chart::Extrusion(blend.clone()),
             Spine::Elliptic { curve, contacts } if ball.range.periodic => Chart::Ellipse {
                 spine: *curve,
                 contacts: contacts.clone(),
@@ -517,6 +562,12 @@ impl BlendSection {
                             hi: w.hi.min(1.),
                             ..w
                         }
+                    } else if let Chart::Extrusion(blend) = &graph.chart {
+                        Window {
+                            lo: w.lo.max(blend.range.lo),
+                            hi: w.hi.min(blend.range.hi),
+                            ..w
+                        }
                     } else {
                         w
                     };
@@ -551,8 +602,10 @@ impl BlendSection {
         }
         let range = ParamRange::bounded(knots[0], knots[knots.len() - 1]);
         let section = Self {
-            graph,
-            windows,
+            solution: Solution::Graph {
+                graph: Box::new(graph),
+                windows,
+            },
             knots,
             range,
             direction,
@@ -575,7 +628,12 @@ impl BlendSection {
     pub fn follows_normal_cross(&self) -> bool {
         // (ds × dt) × grad = dt (grad · ds) - ds (grad · dt).
         // The sign of grad · ds is certified for every window.
-        self.windows[0].increasing ^ self.direction.is_sign_negative() ^ self.graph.swap
+        match &self.solution {
+            Solution::Graph { graph, windows } => {
+                windows[0].increasing ^ self.direction.is_sign_negative() ^ graph.swap
+            }
+            Solution::Tangent(arc) => arc.follows,
+        }
     }
     /// Breaks of the certified windows.
     pub fn knots(&self) -> &[f64] {
@@ -584,16 +642,24 @@ impl BlendSection {
     /// Evaluate the exact section and its implicit first derivative.
     pub fn eval(&self, t: f64) -> CurveDerivs {
         let t = self.range.normalize(t);
+        let (graph, windows) = match &self.solution {
+            Solution::Graph { graph, windows } => (graph, windows),
+            Solution::Tangent(arc) => {
+                let mut d = arc.eval(t * self.direction);
+                d.d1 = d.d1 * self.direction;
+                return d;
+            }
+        };
         let index = self
             .knots
             .partition_point(|&k| k < t)
             .saturating_sub(1)
-            .min(self.windows.len() - 1);
-        let q = self.graph.root(self.windows[index], t * self.direction);
+            .min(windows.len() - 1);
+        let q = graph.root(windows[index], t * self.direction);
         // A certified real root can lie between representable parameters.
         // The cylinder gradient has length twice the distance to its axis.
         // Return a nonfinite point for GeomStore::eval_curve to reject.
-        let residual = match self.graph.cylinder {
+        let residual = match graph.cylinder {
             Some(r) => (q.grad.length() * 0.5 - r).abs(),
             None => q.field.abs(),
         };

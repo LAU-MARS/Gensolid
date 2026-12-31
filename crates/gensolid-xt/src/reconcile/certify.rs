@@ -82,6 +82,13 @@ fn surface(g: &GeomStore, s: &Surface) -> Result<[f64; 5]> {
             let (r, t) = c.radii();
             Ok([(r + t).next_up(), t, (r + t).next_up(), t, t])
         }
+        Surface::Spindle(c) => {
+            // The meridian centre can be negative, and the polar
+            // limits bound v. Only the longitude is periodic.
+            let (r, t) = c.radii();
+            let reach = (r.abs() + t).next_up();
+            Ok([reach, t, reach, t, t])
+        }
         Surface::BSurface(s) => {
             let (a, b) = s.counts();
             let (du, dv) = s.degrees();
@@ -160,7 +167,11 @@ fn lift_bound(
     };
     if matches!(
         s,
-        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_)
+        Surface::Cylinder(_)
+            | Surface::Cone(_)
+            | Surface::Sphere(_)
+            | Surface::Torus(_)
+            | Surface::Spindle(_)
     ) {
         du = angle(a.u, b.u)?;
     }

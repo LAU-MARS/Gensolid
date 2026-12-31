@@ -12,6 +12,9 @@ pub(super) const UNRESOLVED: &str = "cannot bound XT fin parameter correspondenc
 
 mod overlap;
 pub(in crate::fins) use overlap::resolve_open;
+mod spans;
+
+use spans::Pass;
 
 pub(in crate::fins) fn resolve(
     sides: &mut [Side; 2],
@@ -58,25 +61,27 @@ fn solve(
     // retry directions for which a monotone map existed and the final
     // enclosure rejected it. Keep the original trim until certification.
     let mut retry = [false; 2];
-    for (choice, refine) in [
-        (Choice::Single, false),
-        (Choice::Center, false),
-        (Choice::Center, true),
+    for (choice, pass) in [
+        (Choice::Single, Pass::First),
+        (Choice::Center, Pass::First),
+        (Choice::Center, Pass::Uniform),
+        (Choice::Center, Pass::Knots),
     ] {
         if choice == Choice::Center
-            && !refine
+            && pass == Pass::First
             && let Ok(pair) = select(sides, surfaces, ring, tol, p, choice)
         {
             return Ok(pair);
         }
         for (index, retry_direction) in retry.iter_mut().enumerate() {
-            if refine && !*retry_direction {
+            if pass != Pass::First && !*retry_direction {
                 continue;
             }
             let other = 1 - index;
             let s = lookup(surfaces, sides[other].surface)?;
             let c = lift(lookup(surfaces, sides[index].surface)?, &sides[index].uv, p)?;
-            let Ok(uv) = align(&c, s, &sides[other].uv, tol, choice, refine) else {
+            let Ok(uv) = align(&c, s, &sides[other].uv, tol, choice, pass) else {
+                *retry_direction = false;
                 continue;
             };
             // The search only proposes a change of parameter. Redo the complete
@@ -90,8 +95,9 @@ fn solve(
             match select(sides, surfaces, ring, tol, p, choice) {
                 Ok(pair) => return Ok(pair),
                 Err(e) => {
-                    *retry_direction =
-                        choice == Choice::Center && matches!(e.message(), MISMATCH | UNRESOLVED);
+                    *retry_direction = choice == Choice::Center
+                        && (e.message() == MISMATCH
+                            || (pass == Pass::First && e.message() == UNRESOLVED));
                 }
             }
             sides[other].uv = original;
@@ -153,8 +159,9 @@ fn align(
     uv: &BCurve,
     tol: f64,
     choice: Choice,
-    refine: bool,
+    pass: Pass,
 ) -> Result<BCurve> {
+    let refine = pass != Pass::First;
     let bad = || Error::unimplemented("no monotone XT fin correspondence");
     if uv.points().len() > 2048 || uv.degree() > 8 {
         return Err(bad());
@@ -168,7 +175,10 @@ fn align(
     let sample = |u| s.point(uv.eval(u).point);
     let mut stack = vec![(0., 1., r.lo, r.hi)];
     let mut map = vec![(r.lo, 0.)];
-    let subdivisions = if choice == Choice::Center {
+    let mut probes = 8192usize;
+    let subdivisions = if pass == Pass::Knots {
+        512
+    } else if choice == Choice::Center {
         4096usize
     } else {
         384
@@ -211,12 +221,28 @@ fn align(
             }
         };
         // On retry force four levels before letting local probes stop
-        // subdivision. Both passes have the same bound on total work.
+        // subdivision. The final pass has its own work budget.
         let ready = if refine {
             b - a <= 1. / 16.
         } else {
             budget < subdivisions
         };
+        if pass == Pass::Knots && ready && choice.offset(err, 0.) <= limit {
+            let width = c.range.hi - c.range.lo;
+            for (knots, start, end) in [
+                (uv.knots(), l, h),
+                (
+                    c.curve.parameter_knots().unwrap_or_default(),
+                    c.range.lo + width * a,
+                    c.range.lo + width * b,
+                ),
+            ] {
+                spans::probe(knots, start, end, &mut probes, |f| {
+                    err = err.max(distance(point(a + (b - a) * f), sample(l + (h - l) * f)?));
+                    Ok(())
+                })?;
+            }
+        }
         if ready && choice.offset(err, 0.) <= limit {
             map.push((h, b));
             continue;

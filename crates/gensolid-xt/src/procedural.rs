@@ -173,6 +173,39 @@ pub(crate) fn blend_for_traces(
         Ok((crate::import::surface(s, p)?, ranges[i] * sign))
     };
     let [first, second] = support_order(center.sense)?;
+    if let (CurveKind::Intersection { surfaces, .. }, Curve::PatchSection(section)) =
+        (&center.kind, curve)
+        && limits.is_none()
+        && section.is_offset()
+    {
+        let bad = || Error::unimplemented("inconsistent XT offset extrusion and cylinder");
+        let geometry = |id| source.surfaces.iter().find(|s| s.id == id).ok_or_else(bad);
+        let basis = match (&geometry(surfaces[0])?.kind, &geometry(surfaces[1])?.kind) {
+            (SurfaceKind::Offset { basis_surface, .. }, SurfaceKind::Cylinder { .. })
+            | (SurfaceKind::Cylinder { .. }, SurfaceKind::Offset { basis_surface, .. }) => {
+                *basis_surface
+            }
+            _ => return Err(bad()),
+        };
+        let sweep = supporting_surfaces
+            .iter()
+            .position(|&id| id == basis)
+            .ok_or_else(bad)?;
+        let cyl = 1 - sweep;
+        let (Surface::Cylinder(cut), shift) = support(cyl)? else {
+            return Err(bad());
+        };
+        let offset = ranges[sweep] * geometry(basis)?.sense.multiplier().ok_or_else(bad)?;
+        let ball = gensolid_geom::RollingBall::on_extrusion_cylinder(
+            section,
+            cut,
+            shift,
+            offset,
+            second == cyl,
+            p,
+        )?;
+        return Ok(Surface::RollingBall(Box::new(ball)));
+    }
     if let (CurveKind::Intersection { surfaces, .. }, Curve::OffsetSection(section)) =
         (&center.kind, curve)
         && limits.is_none()

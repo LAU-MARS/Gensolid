@@ -10,6 +10,7 @@ use gensolid_core::{Error, Precision, Result};
 use gensolid_math::{Point3, Vec3};
 
 mod certificate;
+pub(crate) use certificate::CylinderSpine;
 mod graph;
 mod swept;
 #[cfg(test)]
@@ -176,6 +177,11 @@ impl Basis {
 }
 
 impl NormalOffset {
+    /// Signed distance measured along the basis surface's natural normal.
+    pub(crate) fn distance(&self) -> f64 {
+        self.distance
+    }
+
     /// Offset a tensor-product patch. Refuses unresolved
     /// normal fields and focal singularities, including interior ones.
     pub fn new(patch: BSurface, distance: f64, p: &Precision) -> Result<Self> {

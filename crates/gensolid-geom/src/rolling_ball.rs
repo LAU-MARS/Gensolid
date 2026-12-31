@@ -92,6 +92,7 @@ impl Contact {
 
 mod chart;
 mod cliff;
+mod extrusion;
 mod intersection;
 mod limits;
 mod projection;
@@ -103,6 +104,7 @@ pub use section::BlendSection;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Spine {
+    Extrusion(Box<extrusion::Blend>),
     Swept {
         curve: Box<crate::OffsetSection>,
         plane_second: bool,
@@ -129,6 +131,7 @@ pub struct BlendContact {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ContactLocus {
+    Extrusion(Box<extrusion::Blend>, bool),
     Radial(Box<Path>, Box<Radial>),
     Swept(Box<crate::OffsetSection>, bool, f64),
 }
@@ -137,6 +140,7 @@ impl BlendContact {
     /// The contact and its spine share a parameter domain.
     pub fn range(&self) -> ParamRange {
         let spine = match &self.locus {
+            ContactLocus::Extrusion(c, second) => return c.contact_range(*second),
             ContactLocus::Swept(c, ..) => return c.range(),
             ContactLocus::Radial(c, _) => c.as_ref(),
         };
@@ -160,6 +164,7 @@ impl BlendContact {
     /// Invert the contact map for a point known to lie on this locus.
     pub fn parameter(&self, q: Point3) -> f64 {
         let t = match &self.locus {
+            ContactLocus::Extrusion(c, second) => c.parameter(q, *second),
             ContactLocus::Swept(c, plane, offset) => c.contact_parameter(q, *plane, *offset),
             ContactLocus::Radial(c, support) => c.parameter(support.lift(q)),
         };
@@ -173,6 +178,11 @@ impl BlendContact {
     /// Point and tangent on the support.
     pub fn eval(&self, t: f64) -> CurveDerivs {
         let (spine, support) = match &self.locus {
+            ContactLocus::Extrusion(c, second) => {
+                let mut d = c.contact(self.oriented(t), *second);
+                d.d1 = d.d1 * self.direction;
+                return d;
+            }
             ContactLocus::Swept(c, plane, offset) => {
                 let mut d = c.contact(self.oriented(t), *plane, *offset);
                 d.d1 = d.d1 * self.direction;
@@ -347,6 +357,12 @@ impl RollingBall {
 
     /// Extract the tangency line at a transverse endpoint.
     pub fn contact(&self, second: bool) -> Result<BlendContact> {
+        if let Spine::Extrusion(curve) = &self.spine {
+            return Ok(BlendContact {
+                locus: ContactLocus::Extrusion(curve.clone(), second),
+                direction: 1.,
+            });
+        }
         if let Spine::Swept {
             curve,
             plane_second,
@@ -390,6 +406,14 @@ impl RollingBall {
     pub fn eval(&self, u: f64, v: f64) -> SurfaceDerivs {
         let u = self.range.normalize(u);
         let (center, tangent, dt, (x, dx), (end, de)) = match &self.spine {
+            Spine::Extrusion(bundle) => {
+                let (c, [(a, da), (b, db)]) = bundle.eval(u);
+                let n = a.cross(b);
+                let dn = da.cross(b) + a.cross(db);
+                let tangent = n / n.length();
+                let dt = (dn - tangent * tangent.dot(dn)) / n.length();
+                (c, tangent, dt, (a, da), (b, db))
+            }
             Spine::Swept {
                 curve,
                 plane_second,

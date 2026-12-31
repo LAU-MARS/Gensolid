@@ -1,7 +1,8 @@
 //! Recover the common part of an XT carrier tube and its incident support
 //! tubes. Only failing, transmitted spatial carriers without fin geometry are
 //! candidates. The original carriers stay in the store. Each replacement
-//! has its own ID, the same geometry type, and unchanged entity tolerances.
+//! has its own ID and unchanged entity tolerances. Only a short circle
+//! trim can change type, after the same-type attempts have failed.
 use gensolid_check::{CheckOptions, FaultKind, Report, check_body};
 use gensolid_core::{Error, Precision, Result, effective_tolerance};
 use gensolid_geom::{
@@ -12,6 +13,8 @@ use gensolid_topo::{BodyId, EdgeId, EntityRef, Model, VertexId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 mod adjust;
 mod certify;
+mod joint;
+mod local;
 mod pivot;
 #[cfg(test)]
 mod tests;
@@ -374,16 +377,34 @@ pub(crate) fn try_reconcile(
             }
         }
     }
-    let has_spline = edges.iter().any(|&id| {
-        let Some(cid) = model.edge(id).ok().and_then(|e| e.curve) else {
-            return false;
-        };
-        matches!(model.geom().curve(cid),Ok(Curve::BCurve(c)) if !c.range().periodic)
-    });
-    let mut attempt = |adjust_poles| {
+    let mut has_spline = false;
+    let mut can_refine = false;
+    for &id in &edges {
+        let cid = model.edge(id)?.curve.ok_or_else(unresolved)?;
+        match model.geom().curve(cid)? {
+            Curve::BCurve(c) if !c.range().periodic => {
+                has_spline = true;
+                can_refine |= c.weights().is_none() && c.degree() <= 3;
+            }
+            Curve::Circle(_) => can_refine = true,
+            _ => {}
+        }
+    }
+    let mut attempt = |adjust_poles, local: bool| {
+        let joint = local && !moves.is_empty();
+        let mut selected = edges.clone();
+        if joint {
+            joint::include_incident(model, &mut selected, &incident, eligible)?;
+        }
         let mut replacements = vec![];
-        for &id in &edges {
-            let (curve, before) = propose(model, id, adjust_poles)?;
+        for &id in &selected {
+            let (curve, before) = if joint {
+                joint::propose(model, id)?
+            } else if local {
+                local::propose(model, id)?
+            } else {
+                propose(model, id, adjust_poles)?
+            };
             replacements.push((id, curve, before));
         }
         model.transaction(|m| {
@@ -397,20 +418,33 @@ pub(crate) fn try_reconcile(
                 m.raw().edge_mut(id)?.curve = Some(cid);
                 let after = span(m, id, cid)?;
                 check_direction(before, after, m.geom().curve_range(cid)?)?;
+                let mut checked_span = after;
                 if let (Curve::Line(a), Curve::Line(b)) =
                     (m.geom().curve(old)?, m.geom().curve(cid)?)
                 {
-                    check_line(a, b, after, radius)?;
+                    if joint {
+                        checked_span =
+                            ParamRange::bounded(before.lo.min(after.lo), before.hi.max(after.hi));
+                        joint::check_line(a, b, checked_span, radius)?;
+                    } else {
+                        check_line(a, b, after, radius)?;
+                    }
+                } else if local && matches!(m.geom().curve(cid)?, Curve::BCurve(_)) {
+                    local::check_limits(m, id, before, after)?;
+                    // Include both original endpoints even if projecting a
+                    // vertex placed the active trim just inside the spline.
+                    checked_span =
+                        ParamRange::bounded(before.lo.min(after.lo), before.hi.max(after.hi));
                 } else if matches!(m.geom().curve(old)?, Curve::Circle(_) | Curve::Ellipse(_)) {
                     pivot::check(m.geom().curve(old)?, m.geom().curve(cid)?, after, radius)?;
                 }
                 for sid in supports(m, id)? {
-                    certify::whole(m.geom(), cid, after, sid, radius, m.precision())?;
+                    certify::whole(m.geom(), cid, checked_span, sid, radius, m.precision())?;
                 }
             }
             for &(id, before) in &incident {
                 // Replaced carriers have already been proved above.
-                if edges.contains(&id) {
+                if selected.contains(&id) {
                     continue;
                 }
                 check_incident(m, id, before)?;
@@ -428,12 +462,16 @@ pub(crate) fn try_reconcile(
     };
     // First keep every shape rigid. Retry only a rejected model with
     // splines, using the same transaction, trim and body checks.
-    let result = attempt(false);
+    let mut result = attempt(false, false);
     if has_spline && result.is_err() {
-        attempt(true)
-    } else {
-        result
+        result = attempt(true, false);
     }
+    // Jointly certify local corrections and all edges incident to a
+    // displaced vertex, including those missed by interior sampling.
+    if result.is_err() && (can_refine || !moves.is_empty()) {
+        return attempt(false, true);
+    }
+    result
 }
 
 // Moving a vertex may extend the effective interval of a different edge.

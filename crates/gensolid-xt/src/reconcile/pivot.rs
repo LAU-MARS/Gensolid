@@ -109,7 +109,7 @@ pub(super) fn propose(
 // libm. Evaluate the Taylor polynomial for exp(i*t/16) by Horner's rule.
 // Both components of its order-16 remainder coefficient, after factoring
 // out (t/16)^16 / 16!, are bounded by one. Double the angle four times.
-fn trig(t: f64) -> Result<(I, I)> {
+pub(super) fn trig(t: f64) -> Result<(I, I)> {
     let x = I::point(t) * I::point(1. / 16.);
     let unit = I::new(-1., 1.).ok_or_else(unresolved)?;
     let (mut s, mut c) = (unit, unit);

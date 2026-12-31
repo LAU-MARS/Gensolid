@@ -63,6 +63,32 @@ fn validate(s: &NormalOffset, uv: impl Iterator<Item = [f64; 2]>) -> Result<()> 
 }
 
 impl PatchSection {
+    /// Select one transverse root on an offset extrusion. The complete
+    /// oriented chart, including its construction limits, must lie on it.
+    pub fn extrusion_cylinder(
+        surface: &NormalOffset,
+        cylinder: Cylinder,
+        sense: f64,
+        chart: &[Point3],
+        p: &Precision,
+    ) -> Result<Self> {
+        let (curve, range, knots) =
+            crate::normal_offset::CylinderSpine::new(surface, cylinder, sense, chart, p)?;
+        Ok(Self {
+            equation: Equation::Extrusion(Box::new(curve)),
+            knots,
+            range,
+            reversed: false,
+        })
+    }
+
+    pub(crate) fn extrusion(&self) -> Option<&crate::normal_offset::CylinderSpine> {
+        match &self.equation {
+            Equation::Extrusion(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Certify the ordered finite intersection of two normal offsets.
     /// Each witness is (u,v) on the first and (s,r) on the second.
     pub fn between_offsets(
@@ -126,6 +152,7 @@ impl PatchSection {
     /// Whether this finite section was constructed on an offset patch.
     pub fn is_offset(&self) -> bool {
         let sheet = match &self.equation {
+            Equation::Extrusion(_) => return true,
             Equation::Scalar { graph, .. } => &graph.patch,
             Equation::Pair(system) => &system.a,
         };

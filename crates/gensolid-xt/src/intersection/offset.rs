@@ -108,6 +108,16 @@ pub(super) fn edge(
         [b, Surface::Offset(a)] => (a, b, -orientation),
         _ => return Err(unsupported()),
     };
+    if let Surface::Cylinder(c) = cut
+        && sheet.direction().is_some()
+        && super::sweep::construction_only(model, basis.id)
+        && (2..=4096).contains(&chart.len())
+        && chart[0].distance(limits[0]) <= p.solver()
+        && chart[chart.len() - 1].distance(limits[1]) <= p.solver()
+    {
+        let section = PatchSection::extrusion_cylinder(sheet, *c, sense, chart, p)?;
+        return Ok(Curve::PatchSection(Box::new(section)));
+    }
     let ends = edge_limits(model, basis)?;
     if !(2..=4096).contains(&chart.len())
         || chart
